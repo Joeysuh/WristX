@@ -1,0 +1,95 @@
+name: Build WristX IPA (Free macOS Runner)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Xcode & SDK versions
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+          test -d WristX.xcodeproj
+
+      - name: Build unsigned Release archive (iOS + embedded watchOS)
+        run: |
+          xcodebuild \
+            -project WristX.xcodeproj \
+            -scheme WristX \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/WristX.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            archive
+
+      - name: Package & verify WatchBridge-compatible IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/WristX.xcarchive/Products/Applications/WristX.app"
+          WATCH_PATH="${APP_PATH}/Watch/WristXWatch.app"
+
+          test -d "${APP_PATH}"
+          test -d "${WATCH_PATH}"
+
+          IOS_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${APP_PATH}/Info.plist")
+          WATCH_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${WATCH_PATH}/Info.plist")
+          COMP_ID=$(/usr/libexec/PlistBuddy -c "Print :WKCompanionAppBundleIdentifier" "${WATCH_PATH}/Info.plist")
+          WK_APP=$(/usr/libexec/PlistBuddy -c "Print :WKApplication" "${WATCH_PATH}/Info.plist")
+          WK_IND=$(/usr/libexec/PlistBuddy -c "Print :WKRunsIndependentlyOfCompanionApp" "${WATCH_PATH}/Info.plist")
+
+          echo "Verified WristX: iOS=${IOS_ID}, Watch=${WATCH_ID}, Companion=${COMP_ID}, WKApp=${WK_APP}, Independent=${WK_IND}"
+          test "${IOS_ID}" = "com.wristx.app"
+          test "${WATCH_ID}" = "com.wristx.app.watchkitapp"
+          test "${COMP_ID}" = "com.wristx.app"
+
+          mkdir -p build/ipa/Payload
+          cp -R "${APP_PATH}" build/ipa/Payload/
+          find build/ipa/Payload -name "_CodeSignature" -type d -exec rm -rf {} +
+          find build/ipa/Payload -name "embedded.mobileprovision" -delete
+
+          (cd build/ipa && zip -qry ../WristX.ipa Payload)
+          ls -lh build/WristX.ipa
+
+      - name: Upload WristX.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WristX-IPA
+          path: build/WristX.ipa
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish direct-download GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest"
+          NOTES="Standalone Apple Watch X scroller (**WristX.ipa**) — auto-opens x.com/home, stays signed in, WatchBridge-ready, built free on GitHub Actions macOS."
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "WristX Latest IPA" --notes "${NOTES}"
+            gh release upload "${TAG}" build/WristX.ipa --clobber
+          else
+            gh release create "${TAG}" build/WristX.ipa \
+              --title "WristX Latest IPA" \
+              --notes "${NOTES}"
+          fi

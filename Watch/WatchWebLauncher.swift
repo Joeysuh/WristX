@@ -1,0 +1,69 @@
+import AuthenticationServices
+import Combine
+import Foundation
+import WatchKit
+
+@MainActor
+final class WatchWebLauncher: ObservableObject {
+    @Published var isOpening = false
+    @Published var lastError: String?
+
+    private var currentSession: ASWebAuthenticationSession?
+
+    func open(url: URL, ephemeral: Bool) {
+        currentSession?.cancel()
+        currentSession = nil
+        lastError = nil
+        isOpening = true
+
+        WKInterfaceDevice.current().play(.click)
+
+        let completion: ASWebAuthenticationSession.CompletionHandler = { [weak self] _, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isOpening = false
+                self.currentSession = nil
+
+                if let authError = error as? ASWebAuthenticationSessionError,
+                   authError.code == .canceledLogin {
+                    return
+                }
+                if let error {
+                    self.lastError = error.localizedDescription
+                }
+            }
+        }
+
+        let session: ASWebAuthenticationSession
+        if #available(watchOS 10.4, *) {
+            session = ASWebAuthenticationSession(
+                url: url,
+                callback: .customScheme(AppBrand.callbackScheme),
+                completionHandler: completion
+            )
+        } else {
+            session = ASWebAuthenticationSession(
+                url: url,
+                callbackURLScheme: AppBrand.callbackScheme,
+                completionHandler: completion
+            )
+        }
+
+        session.prefersEphemeralWebBrowserSession = ephemeral
+        currentSession = session
+
+        if !session.start() {
+            isOpening = false
+            currentSession = nil
+            lastError = "Could not start Watch web session."
+        }
+    }
+
+    func open(bookmark: FeedBookmark, ephemeral: Bool) {
+        guard let url = bookmark.url else {
+            lastError = "Invalid URL: \(bookmark.urlString)"
+            return
+        }
+        open(url: url, ephemeral: ephemeral)
+    }
+}
