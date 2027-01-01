@@ -9,6 +9,7 @@ struct WatchContentView: View {
 
     @State private var didAutoOpen = false
     @State private var showingAddSheet = false
+    @State private var showingComposeSheet = false
 
     private var ephemeral: Bool { !staySignedIn }
 
@@ -27,9 +28,9 @@ struct WatchContentView: View {
                                 Text(AppBrand.primaryActionTitle)
                                     .font(.headline)
                                     .foregroundStyle(.white)
-                                Text(staySignedIn ? "Stays signed in" : "Instant · no login")
+                                Text(staySignedIn ? AppBrand.signedInSubtitle : AppBrand.guestSubtitle)
                                     .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.8))
+                                    .foregroundStyle(.white.opacity(0.85))
                             }
                             Spacer()
                             if launcher.isOpening {
@@ -43,6 +44,14 @@ struct WatchContentView: View {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .fill(AppBrand.accentColor.gradient)
                     )
+
+                    Button {
+                        showingComposeSheet = true
+                    } label: {
+                        Label(AppBrand.composeTitle, systemImage: "square.and.pencil")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(AppBrand.accentColor)
+                    }
                 }
 
                 if let error = launcher.lastError {
@@ -84,14 +93,17 @@ struct WatchContentView: View {
                 } footer: {
                     Text(
                         staySignedIn
-                            ? "Saves login cookies on your Watch. Tip: tap a password field to autofill from iPhone."
-                            : "Skips Apple's sign-in prompt and opens immediately with no saved cookies."
+                            ? AppBrand.interactionHint
+                            : "Logged-out browsing only — turn Stay Signed In on to like, comment, reply, or post."
                     )
                 }
             }
             .navigationTitle(AppBrand.appName)
             .sheet(isPresented: $showingAddSheet) {
                 AddBookmarkWatchView()
+            }
+            .sheet(isPresented: $showingComposeSheet) {
+                QuickPostWatchView()
             }
             .onAppear {
                 if autoOpen && !didAutoOpen {

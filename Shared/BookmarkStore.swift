@@ -6,7 +6,7 @@ final class BookmarkStore: NSObject, ObservableObject {
     @Published private(set) var bookmarks: [FeedBookmark]
     @Published var syncStatus: String = "Standalone"
 
-    private let storageKey = "\(AppBrand.storagePrefix).bookmarks.v1"
+    private let storageKey = "\(AppBrand.storagePrefix).bookmarks.v2"
     private let contextKey = "bookmarks_json"
     private var sessionActivated = false
 
