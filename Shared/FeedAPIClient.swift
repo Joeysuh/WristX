@@ -80,6 +80,14 @@ final class FeedAPIClient {
     func searchPosts(query: String, settings: WatchQOLSettings) async throws -> [SocialPost] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        let custom = settings.customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            let all = try await fetchCustomJSON(urlString: custom)
+            let needle = trimmed.lowercased()
+            return all.filter {
+                "\($0.title ?? "") \($0.body) \($0.author) \($0.handle)".lowercased().contains(needle)
+            }
+        }
         let searchChannel = FeedChannel(
             title: trimmed,
             query: trimmed,
@@ -125,7 +133,7 @@ final class FeedAPIClient {
             do {
                 let posts = try await fetchCustomJSON(urlString: custom)
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
-                return ConnectionTestResult(ok: true, summary: "Custom feed OK · \(posts.count) posts (\(ms) ms)", latencyMs: ms)
+                return ConnectionTestResult(ok: true, summary: "Feed OK - \(posts.count) posts (\(ms) ms)", latencyMs: ms)
             } catch {
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
                 return ConnectionTestResult(ok: false, summary: error.localizedDescription, latencyMs: ms)
@@ -134,7 +142,7 @@ final class FeedAPIClient {
 
         let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else {
-            return ConnectionTestResult(ok: false, summary: "Enter an X API v2 token or custom JSON feed URL first.", latencyMs: 0)
+            return ConnectionTestResult(ok: false, summary: "Enter an X API v2 token or RSS / Atom / JSON Feed URL first.", latencyMs: 0)
         }
 
         do {
@@ -219,11 +227,12 @@ final class FeedAPIClient {
         guard let url = URL(string: urlString) else { throw APIError.invalidURL }
         var req = URLRequest(url: url)
         req.timeoutInterval = 18
+        req.setValue("application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml, */*", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw APIError.httpStatus(http.statusCode, "Custom feed failed")
         }
-        return try JSONDecoder().decode([SocialPost].self, from: data)
+        return try UniversalFeedParser.parse(data: data, sourceURL: url)
     }
 
     private func buildTimelineURL(base: String, extraQuery: [URLQueryItem]) throws -> URL {
@@ -231,7 +240,7 @@ final class FeedAPIClient {
         var items = extraQuery
         items.append(contentsOf: [
             URLQueryItem(name: "max_results", value: "20"),
-            URLQueryItem(name: "tweet.fields", value: "created_at,public_metrics,attachments,author_id,referenced_tweets"),
+            URLQueryItem(name: "tweet.fields", value: "created_at,public_metrics,attachments,author_id,referenced_tweets,entities,possibly_sensitive"),
             URLQueryItem(name: "expansions", value: "author_id,attachments.media_keys"),
             URLQueryItem(name: "user.fields", value: "name,username,verified"),
             URLQueryItem(name: "media.fields", value: "type,url,preview_image_url,variants,duration_ms")
@@ -308,15 +317,21 @@ final class FeedAPIClient {
                 }?
                 .url
 
-            let imageURL = mediaItems.first(where: { $0.type == "photo" })?.url ?? firstVideo?.preview_image_url
+            let photoURLs: [String] = mediaItems.compactMap { item in
+                guard item.type == "photo", let url = item.url, !url.isEmpty else { return nil }
+                return url
+            }
+            let imageURL = photoURLs.first ?? firstVideo?.preview_image_url
             let durationLabel = firstVideo?.duration_ms.map { ms -> String in
                 let total = max(1, ms / 1000)
                 return String(format: "%d:%02d", total / 60, total % 60)
             }
             let isRetweet = (tweet.referenced_tweets ?? []).contains { $0.type == "retweeted" }
 
+            let externalLink = Self.extractExternalLink(from: tweet.entities)
+
             var cleanedText = tweet.text.unescapingHTMLEntities
-            if imageURL != nil || bestMP4 != nil {
+            if imageURL != nil || bestMP4 != nil || externalLink != nil {
                 cleanedText = Self.stripTrailingTcoURL(cleanedText)
             }
 
@@ -332,8 +347,12 @@ final class FeedAPIClient {
                 title: nil,
                 body: cleanedText,
                 imageURLString: imageURL,
+                mediaGalleryURLStrings: photoURLs,
                 videoURLString: bestMP4,
                 videoDurationLabel: durationLabel,
+                externalLinkURLString: externalLink?.url,
+                externalLinkDomain: externalLink?.domain,
+                isNSFW: tweet.possibly_sensitive ?? false,
                 webURLString: "https://x.com/\(username)/status/\(tweet.id)",
                 likeCount: tweet.public_metrics?.like_count ?? 0,
                 commentCount: tweet.public_metrics?.reply_count ?? 0,
@@ -348,6 +367,36 @@ final class FeedAPIClient {
         }
 
         return FeedPage(posts: posts, nextCursor: resp.meta?.next_token)
+    }
+
+    private static func extractExternalLink(from entities: XTweetsResponse.Tweet.Entities?) -> (url: String, domain: String)? {
+        guard let urls = entities?.urls, !urls.isEmpty else { return nil }
+        for item in urls {
+            guard let expanded = item.expanded_url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !expanded.isEmpty,
+                  let parsed = URL(string: expanded),
+                  let scheme = parsed.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let rawHost = parsed.host?.lowercased() else {
+                continue
+            }
+            let bareHost = rawHost.replacingOccurrences(of: "www.", with: "")
+            if bareHost == "twitter.com" || bareHost.hasSuffix(".twitter.com") ||
+               bareHost == "x.com" || bareHost.hasSuffix(".x.com") ||
+               bareHost == "t.co" {
+                continue
+            }
+            let displayDomain: String
+            if !bareHost.isEmpty {
+                displayDomain = bareHost
+            } else if let display = item.display_url, !display.isEmpty {
+                displayDomain = display.split(separator: "/").first.map(String.init) ?? display
+            } else {
+                displayDomain = rawHost
+            }
+            return (expanded, displayDomain)
+        }
+        return nil
     }
 
     private static func stripTrailingTcoURL(_ text: String) -> String {
@@ -390,6 +439,14 @@ private struct XTweetsResponse: Decodable {
         }
         struct Attachments: Decodable { let media_keys: [String]? }
         struct Ref: Decodable { let type: String }
+        struct Entities: Decodable {
+            struct URLEntity: Decodable {
+                let url: String?
+                let expanded_url: String?
+                let display_url: String?
+            }
+            let urls: [URLEntity]?
+        }
         let id: String
         let text: String
         let author_id: String?
@@ -397,6 +454,8 @@ private struct XTweetsResponse: Decodable {
         let public_metrics: Metrics?
         let attachments: Attachments?
         let referenced_tweets: [Ref]?
+        let entities: Entities?
+        let possibly_sensitive: Bool?
     }
     struct User: Decodable {
         let id: String

@@ -10,19 +10,41 @@ struct WatchRootView: View {
     @State private var showingMenu = false
     @State private var showingAccounts = false
     @State private var showingSearch = false
+    @State private var showingCollections = false
+    @State private var collectionsInitialTab: WatchCollectionTab = .saved
     @State private var showingCompose = false
     @State private var selectedPostID: String?
-    @State private var zoomPhoto: PhotoURLItem?
+    @State private var zoomGallery: PhotoGalleryItem?
+    @State private var didAutoLaunchWeb = false
+
+    private var showReadingProgressBar: Bool {
+        store.settings.viewStyle == .bigCard && !store.visiblePosts.isEmpty
+    }
+
+    private var activePostID: String? {
+        let items = store.visiblePosts
+        guard !items.isEmpty else { return nil }
+        if store.settings.viewStyle == .bigCard {
+            guard items.indices.contains(activeIndex) else { return nil }
+            return items[activeIndex].id
+        } else {
+            return visibleCompactIDs.first ?? items.first?.id
+        }
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
 
             feedContent
-                .padding(.top, 31)
+                .padding(.top, showReadingProgressBar ? 35 : 31)
 
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 topChromeBar
+
+                if showReadingProgressBar {
+                    readingProgressBar
+                }
 
                 if let toast = store.toastMessage {
                     toastPill(toast, isError: store.toastIsError)
@@ -34,14 +56,38 @@ struct WatchRootView: View {
         .task {
             if store.settings.hasLiveNativeSource {
                 await store.refreshFeed()
+            } else if store.settings.launchMode == .liveWeb, !didAutoLaunchWeb {
+                didAutoLaunchWeb = true
+                let targetURL = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString)
+                if let targetURL {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard !Task.isCancelled else { return }
+                    webLauncher.open(
+                        url: targetURL,
+                        ephemeral: store.shouldUseEphemeralWebSession,
+                        hapticsEnabled: store.settings.hapticsEnabled
+                    )
+                }
             }
         }
+        .task(id: activePostID) {
+            guard let postID = activePostID, !store.isRead(postID) else { return }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            store.markAsRead(postID: postID)
+        }
         .onChange(of: store.visiblePosts.count) { _, newCount in
-            if activeIndex >= newCount {
+            if newCount == 0 {
+                activeIndex = 0
+            } else if activeIndex >= newCount && !(store.hasMorePages && activeIndex == newCount) {
                 activeIndex = max(0, newCount - 1)
             }
         }
         .onChange(of: store.activeAccountID) { _, _ in
+            activeIndex = 0
+            visibleCompactIDs = []
+        }
+        .onChange(of: store.activeChannel.id) { _, _ in
             activeIndex = 0
             visibleCompactIDs = []
         }
@@ -53,6 +99,7 @@ struct WatchRootView: View {
         }
         .sheet(isPresented: $showingMenu) {
             WatchMenuSheet(
+                canJumpToTop: activeIndex > 0,
                 onOpenAccounts: {
                     showingMenu = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { showingAccounts = true }
@@ -60,6 +107,19 @@ struct WatchRootView: View {
                 onOpenSearch: {
                     showingMenu = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { showingSearch = true }
+                },
+                onOpenCollections: { tab in
+                    collectionsInitialTab = tab
+                    showingMenu = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { showingCollections = true }
+                },
+                onJumpToTop: {
+                    showingMenu = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            activeIndex = 0
+                        }
+                    }
                 }
             )
         }
@@ -68,6 +128,9 @@ struct WatchRootView: View {
         }
         .sheet(isPresented: $showingSearch) {
             WatchSearchSheet()
+        }
+        .sheet(isPresented: $showingCollections) {
+            WatchCollectionsView(initialTab: collectionsInitialTab)
         }
         .sheet(isPresented: $showingCompose) {
             QuickComposeWatchSheet()
@@ -78,9 +141,33 @@ struct WatchRootView: View {
         )) { selection in
             PostDetailWatchView(postID: selection.id)
         }
-        .sheet(item: $zoomPhoto) { photo in
-            ZoomablePhotoSheet(url: photo.url, caption: photo.caption)
+        .sheet(item: $zoomGallery) { gallery in
+            ZoomablePhotoSheet(
+                urls: gallery.urls,
+                initialIndex: gallery.initialIndex,
+                caption: gallery.caption
+            )
         }
+    }
+
+    private var readingProgressBar: some View {
+        let total = max(1, store.visiblePosts.count)
+        let current = min(max(1, activeIndex + 1), total)
+        let fraction = CGFloat(current) / CGFloat(total)
+
+        return GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.12))
+                Capsule()
+                    .fill(store.settings.resolvedAccent)
+                    .frame(width: max(2, geo.size.width * fraction))
+                    .animation(.easeOut(duration: 0.22), value: activeIndex)
+            }
+        }
+        .frame(height: 2)
+        .padding(.horizontal, 10)
+        .accessibilityHidden(true)
     }
 
     private func toastPill(_ text: String, isError: Bool) -> some View {
@@ -90,7 +177,7 @@ struct WatchRootView: View {
             HStack(spacing: 5) {
                 Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
                     .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(isError ? Color(red: 1.0, green: 0.45, blue: 0.45) : AppBrand.accentColor)
+                    .foregroundStyle(isError ? Color(red: 1.0, green: 0.45, blue: 0.45) : store.settings.resolvedAccent)
                 Text(text)
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(.white)
@@ -185,9 +272,9 @@ struct WatchRootView: View {
             } label: {
                 Image(systemName: "square.and.pencil")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(store.settings.resolvedAccentForeground)
                     .frame(width: 22, height: 22)
-                    .background(Circle().fill(AppBrand.accentColor))
+                    .background(Circle().fill(store.settings.resolvedAccent))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Compose new post")
@@ -200,35 +287,95 @@ struct WatchRootView: View {
     private var feedContent: some View {
         let items = store.visiblePosts
         if items.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "line.3.horizontal.decrease.circle")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                Text("No matching posts")
-                    .font(.footnote.weight(.semibold))
-                Button("Reset Filters") {
-                    store.settings.mediaOnly = false
-                    store.settings.hideReposts = false
-                    store.settings.mutedKeywords = []
-                    store.persistAndSync(immediate: true)
+            if store.settings.hideReadPosts && !store.posts.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(store.settings.resolvedAccent)
+
+                    Text("All Caught Up")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(.white)
+
+                    Text("\(store.postsReadToday) read today")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+
+                    VStack(spacing: 6) {
+                        Button {
+                            if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                            store.settings.hideReadPosts = false
+                            store.persistAndSync(immediate: true)
+                        } label: {
+                            Text("Show Read Posts")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(store.settings.resolvedAccentForeground)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(store.settings.resolvedAccent))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                            Task { await store.refreshFeed() }
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color(white: 0.16)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
                 }
-                .font(.caption)
-                .tint(AppBrand.accentColor)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    Text("No matching posts")
+                        .font(.footnote.weight(.semibold))
+                    Button {
+                        if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                        store.settings.mediaOnly = false
+                        store.settings.hideReposts = false
+                        store.settings.hideReadPosts = false
+                        store.settings.mutedKeywords = []
+                        store.persistAndSync(immediate: true)
+                    } label: {
+                        Text("Reset Filters")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(store.settings.resolvedAccentForeground)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(store.settings.resolvedAccent))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if store.settings.viewStyle == .bigCard {
             TabView(selection: $activeIndex) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, post in
                     PostCardView(
                         post: post,
                         isActive: index == activeIndex,
+                        isRead: store.isRead(post.id),
+                        isQueued: store.isQueued(post.id),
                         settings: store.settings,
                         onLike: { store.toggleLike(postID: post.id) },
                         onDownvote: { store.toggleDownvote(postID: post.id) },
                         onRepost: { store.toggleRepost(postID: post.id) },
                         onBookmark: { store.toggleBookmark(postID: post.id) },
+                        onQueue: { store.toggleQueue(postID: post.id) },
                         onOpenDetail: { selectedPostID = post.id },
-                        onOpenPhoto: { url, caption in zoomPhoto = PhotoURLItem(url: url, caption: caption) }
+                        onOpenPhoto: { urls, idx, caption in
+                            zoomGallery = PhotoGalleryItem(urls: urls, initialIndex: idx, caption: caption)
+                        }
                     )
                     .tag(index)
                 }
@@ -247,7 +394,7 @@ struct WatchRootView: View {
                                 Label("Load More Posts", systemImage: "arrow.down.circle.fill")
                                     .font(.footnote.weight(.semibold))
                             }
-                            .tint(AppBrand.accentColor)
+                            .tint(store.settings.resolvedAccent)
                         }
                     }
                     .tag(items.count)
@@ -262,13 +409,18 @@ struct WatchRootView: View {
                         PostCardView(
                             post: post,
                             isActive: post.id == activeCompactID,
+                            isRead: store.isRead(post.id),
+                            isQueued: store.isQueued(post.id),
                             settings: store.settings,
                             onLike: { store.toggleLike(postID: post.id) },
                             onDownvote: { store.toggleDownvote(postID: post.id) },
                             onRepost: { store.toggleRepost(postID: post.id) },
                             onBookmark: { store.toggleBookmark(postID: post.id) },
+                            onQueue: { store.toggleQueue(postID: post.id) },
                             onOpenDetail: { selectedPostID = post.id },
-                            onOpenPhoto: { url, caption in zoomPhoto = PhotoURLItem(url: url, caption: caption) }
+                            onOpenPhoto: { urls, idx, caption in
+                                zoomGallery = PhotoGalleryItem(urls: urls, initialIndex: idx, caption: caption)
+                            }
                         )
                         .onAppear {
                             if !visibleCompactIDs.contains(post.id) {
@@ -295,7 +447,7 @@ struct WatchRootView: View {
                                     .font(.caption.weight(.semibold))
                             }
                         }
-                        .tint(AppBrand.accentColor)
+                        .tint(store.settings.resolvedAccent)
                         .padding(.vertical, 6)
                     }
                 }
@@ -315,15 +467,55 @@ private struct WatchMenuSheet: View {
     @EnvironmentObject private var webLauncher: WatchWebLauncher
     @Environment(\.dismiss) private var dismiss
 
+    let canJumpToTop: Bool
     let onOpenAccounts: () -> Void
     let onOpenSearch: () -> Void
+    let onOpenCollections: (WatchCollectionTab) -> Void
+    let onJumpToTop: () -> Void
 
     @State private var newChannelText = ""
-    @State private var selectedSavedPostID: String?
 
     var body: some View {
         NavigationStack {
             List {
+                // Compact 3-column Reading Stats Banner
+                Section {
+                    HStack(spacing: 4) {
+                        statColumn(
+                            value: "\(store.postsReadToday)",
+                            label: "Today",
+                            valueColor: store.settings.resolvedAccent
+                        )
+
+                        Divider()
+                            .frame(height: 22)
+
+                        statColumn(
+                            value: "\(store.savedPosts.count)",
+                            label: "Saved",
+                            valueColor: .white
+                        )
+
+                        Divider()
+                            .frame(height: 22)
+
+                        statColumn(
+                            value: "\(store.queuedPosts.count)",
+                            label: "Queue",
+                            valueColor: .white
+                        )
+                    }
+                    .padding(.vertical, 3)
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color(white: 0.11))
+                    )
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(
+                        "Reading stats: \(store.postsReadToday) read today, \(store.savedPosts.count) saved, \(store.queuedPosts.count) in queue"
+                    )
+                }
+
                 Section("Quick Actions") {
                     Button {
                         onOpenAccounts()
@@ -355,6 +547,35 @@ private struct WatchMenuSheet: View {
                     }
 
                     Button {
+                        if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                        let targetTab: WatchCollectionTab = (store.savedPosts.isEmpty && !store.queuedPosts.isEmpty) ? .queue : .saved
+                        onOpenCollections(targetTab)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "rectangle.stack.fill")
+                                .font(.footnote)
+                                .foregroundStyle(store.settings.resolvedAccent)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Saved & Queue Deck")
+                                    .font(.footnote.weight(.semibold))
+                                Text("\(store.savedPosts.count) saved · \(store.queuedPosts.count) queued")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if canJumpToTop {
+                        Button {
+                            if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                            onJumpToTop()
+                        } label: {
+                            Label("Jump to Top", systemImage: "arrow.up.to.line")
+                                .font(.footnote.weight(.medium))
+                        }
+                    }
+
+                    Button {
                         dismiss()
                         Task { await store.refreshFeed() }
                     } label: {
@@ -377,7 +598,7 @@ private struct WatchMenuSheet: View {
                     } label: {
                         Label("Live \(AppBrand.platformName) Web (Free)", systemImage: "safari")
                             .font(.footnote.weight(.semibold))
-                            .foregroundStyle(AppBrand.accentColor)
+                            .foregroundStyle(store.settings.resolvedAccent)
                     }
                 }
 
@@ -394,7 +615,7 @@ private struct WatchMenuSheet: View {
                                 if channel.id == store.activeChannel.id {
                                     Image(systemName: "checkmark")
                                         .font(.caption2.weight(.bold))
-                                        .foregroundStyle(AppBrand.accentColor)
+                                        .foregroundStyle(store.settings.resolvedAccent)
                                 }
                             }
                         }
@@ -414,7 +635,7 @@ private struct WatchMenuSheet: View {
                             }
                         } label: {
                             Image(systemName: "plus.circle.fill")
-                                .foregroundStyle(AppBrand.accentColor)
+                                .foregroundStyle(store.settings.resolvedAccent)
                         }
                         .buttonStyle(.plain)
                         .disabled(newChannelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -422,10 +643,30 @@ private struct WatchMenuSheet: View {
                     }
                 }
 
-                Section("Quality of Life") {
+                Section("Quality of Life & Appearance") {
                     Picker("Layout", selection: $store.settings.viewStyle) {
                         ForEach(FeedViewStyle.allCases) { style in
                             Text(style.label).tag(style)
+                        }
+                    }
+                    .font(.footnote)
+
+                    Picker("Accent Color", selection: $store.settings.accentPreset) {
+                        ForEach(AppAccentPreset.allCases) { preset in
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(preset.color)
+                                    .frame(width: 10, height: 10)
+                                Text(preset.label)
+                            }
+                            .tag(preset)
+                        }
+                    }
+                    .font(.footnote)
+
+                    Picker("Launch Mode", selection: $store.settings.launchMode) {
+                        ForEach(WatchLaunchMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
                         }
                     }
                     .font(.footnote)
@@ -464,6 +705,10 @@ private struct WatchMenuSheet: View {
                         .font(.footnote)
                     Toggle("Media Only", isOn: $store.settings.mediaOnly)
                         .font(.footnote)
+                    Toggle("Hide Read Posts", isOn: $store.settings.hideReadPosts)
+                        .font(.footnote)
+                    Toggle("Blur Spoilers/NSFW", isOn: $store.settings.blurSensitiveMedia)
+                        .font(.footnote)
                     if AppBrand.platformName == "X" {
                         Toggle("Hide Reposts", isOn: $store.settings.hideReposts)
                             .font(.footnote)
@@ -472,29 +717,27 @@ private struct WatchMenuSheet: View {
                         .font(.footnote)
                 }
 
-                if !store.savedPosts.isEmpty {
-                    Section("Saved Offline (\(store.savedPosts.count))") {
-                        ForEach(store.savedPosts) { post in
-                            Button {
-                                selectedSavedPostID = post.id
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(post.title ?? post.body)
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(2)
-                                    Text(post.author)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .onDelete { offsets in
-                            store.removeSavedPost(at: offsets)
-                        }
+                Section("Tools & Storage") {
+                    Button {
+                        store.markAllRead()
+                        if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.success) }
+                    } label: {
+                        Label(
+                            store.unreadCount > 0 ? "Mark All Read (\(store.unreadCount))" : "Mark All Read",
+                            systemImage: "checkmark.circle"
+                        )
+                        .font(.caption)
                     }
-                }
 
-                Section("Storage") {
+                    Button {
+                        store.clearReadHistory()
+                        if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                    } label: {
+                        Label("Clear Read History", systemImage: "arrow.counterclockwise")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Button {
                         store.clearMediaAndFeedCache()
                         if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.success) }
@@ -509,13 +752,22 @@ private struct WatchMenuSheet: View {
             .onChange(of: store.settings) { _, _ in
                 store.persistAndSync(immediate: false)
             }
-            .sheet(item: Binding(
-                get: { selectedSavedPostID.map { PostSelection(id: $0) } },
-                set: { selectedSavedPostID = $0?.id }
-            )) { sel in
-                PostDetailWatchView(postID: sel.id)
-            }
         }
+    }
+
+    private func statColumn(value: String, label: String, valueColor: Color) -> some View {
+        VStack(spacing: 1) {
+            Text(value)
+                .font(.system(size: 13.5, weight: .bold))
+                .monospacedDigit()
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+            Text(label)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -530,6 +782,9 @@ private struct QuickComposeWatchSheet: View {
 
     private var maxLength: Int { AppBrand.platformName == "X" ? 280 : 300 }
     private var remaining: Int { maxLength - draft.count }
+    private var canSubmit: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && remaining >= 0 && !isPosting
+    }
 
     var body: some View {
         NavigationStack {
@@ -579,8 +834,9 @@ private struct QuickComposeWatchSheet: View {
                         }
                     }
                 }
-                .tint(AppBrand.accentColor)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || remaining < 0 || isPosting)
+                .foregroundStyle(canSubmit ? store.settings.resolvedAccent : .secondary)
+                .tint(store.settings.resolvedAccent)
+                .disabled(!canSubmit)
             }
             .navigationTitle("New Post")
         }

@@ -77,6 +77,61 @@ enum MediaQualityMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum WatchLaunchMode: String, Codable, CaseIterable, Identifiable {
+    case nativeCards = "nativeCards"
+    case liveWeb = "liveWeb"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .nativeCards: return "Native OLED Cards"
+        case .liveWeb: return "Instant Free Live Web"
+        }
+    }
+}
+
+enum AppAccentPreset: String, Codable, CaseIterable, Identifiable {
+    case platform = "platform"
+    case sky = "sky"
+    case orange = "orange"
+    case emerald = "emerald"
+    case purple = "purple"
+    case amber = "amber"
+    case monochrome = "monochrome"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .platform: return "Default"
+        case .sky: return "Sky Blue"
+        case .orange: return "Sunset"
+        case .emerald: return "Emerald"
+        case .purple: return "Violet"
+        case .amber: return "Amber"
+        case .monochrome: return "OLED White"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .platform: return AppBrand.accentColor
+        case .sky: return Color(red: 0.11, green: 0.61, blue: 0.94)
+        case .orange: return Color(red: 1.0, green: 0.27, blue: 0.0)
+        case .emerald: return Color(red: 0.06, green: 0.73, blue: 0.51)
+        case .purple: return Color(red: 0.66, green: 0.33, blue: 0.97)
+        case .amber: return Color(red: 0.96, green: 0.62, blue: 0.04)
+        case .monochrome: return Color(white: 0.92)
+        }
+    }
+
+    /// Foreground text color on top of filled accent pills/buttons for crisp contrast.
+    var foregroundOnAccent: Color {
+        self == .monochrome ? .black : .white
+    }
+}
+
 struct AccountProfile: Identifiable, Codable, Equatable, Hashable {
     static let paletteHexes = ["1d9bf0", "ff4500", "a855f7", "22c55e", "ec4899", "f59e0b", "64748b"]
 
@@ -120,12 +175,12 @@ struct AccountProfile: Identifiable, Codable, Equatable, Hashable {
 
     var modeLabel: String {
         if !customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "Custom JSON"
+            return "Live Feed URL"
         }
         if !apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "Live API"
         }
-        return ephemeralWebSession ? "Private Web" : "Live Web"
+        return ephemeralWebSession ? "Private Web" : "Free Web"
     }
 }
 
@@ -148,19 +203,26 @@ struct WatchQOLSettings: Codable, Equatable {
     var textSize: FeedTextSize = .regular
     var sortOrder: FeedSortOrder = .hot
     var mediaQuality: MediaQualityMode = .auto
+    var accentPreset: AppAccentPreset = .platform
+    var launchMode: WatchLaunchMode = .nativeCards
     var autoPlayVideos: Bool = true
     var mutedByDefault: Bool = true
     var mediaOnly: Bool = false
     var hideReposts: Bool = false
+    var hideReadPosts: Bool = false
+    var blurSensitiveMedia: Bool = true
     var hapticsEnabled: Bool = true
     var mutedKeywords: [String] = []
     var quickReplies: [String] = WatchQOLSettings.defaultQuickReplies
     /// Active account's optional official API token (synced from active AccountProfile).
     var apiToken: String = ""
-    /// Active account's optional custom HTTPS JSON feed URL (synced from active AccountProfile).
+    /// Active account's optional free RSS / Atom / JSON Feed 1.1 / SocialPost JSON URL.
     var customFeedURL: String = ""
     /// Whether the fallback web session keeps login cookies for non-ephemeral accounts.
     var staySignedInWeb: Bool = true
+
+    var resolvedAccent: Color { accentPreset.color }
+    var resolvedAccentForeground: Color { accentPreset.foregroundOnAccent }
 
     var hasLiveNativeSource: Bool {
         !apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
@@ -175,10 +237,14 @@ struct WatchQOLSettings: Codable, Equatable {
         textSize = try c.decodeIfPresent(FeedTextSize.self, forKey: .textSize) ?? .regular
         sortOrder = try c.decodeIfPresent(FeedSortOrder.self, forKey: .sortOrder) ?? .hot
         mediaQuality = try c.decodeIfPresent(MediaQualityMode.self, forKey: .mediaQuality) ?? .auto
+        accentPreset = try c.decodeIfPresent(AppAccentPreset.self, forKey: .accentPreset) ?? .platform
+        launchMode = try c.decodeIfPresent(WatchLaunchMode.self, forKey: .launchMode) ?? .nativeCards
         autoPlayVideos = try c.decodeIfPresent(Bool.self, forKey: .autoPlayVideos) ?? true
         mutedByDefault = try c.decodeIfPresent(Bool.self, forKey: .mutedByDefault) ?? true
         mediaOnly = try c.decodeIfPresent(Bool.self, forKey: .mediaOnly) ?? false
         hideReposts = try c.decodeIfPresent(Bool.self, forKey: .hideReposts) ?? false
+        hideReadPosts = try c.decodeIfPresent(Bool.self, forKey: .hideReadPosts) ?? false
+        blurSensitiveMedia = try c.decodeIfPresent(Bool.self, forKey: .blurSensitiveMedia) ?? true
         hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
         mutedKeywords = try c.decodeIfPresent([String].self, forKey: .mutedKeywords) ?? []
         let decodedReplies = try c.decodeIfPresent([String].self, forKey: .quickReplies) ?? Self.defaultQuickReplies
@@ -221,6 +287,7 @@ struct SocialComment: Identifiable, Codable, Equatable, Hashable {
     var relativeTime: String
     var score: Int
     var depth: Int
+    var isLiked: Bool
 
     init(
         id: String = UUID().uuidString,
@@ -229,7 +296,8 @@ struct SocialComment: Identifiable, Codable, Equatable, Hashable {
         text: String,
         relativeTime: String = "now",
         score: Int = 1,
-        depth: Int = 0
+        depth: Int = 0,
+        isLiked: Bool = false
     ) {
         self.id = id
         self.author = author
@@ -238,6 +306,19 @@ struct SocialComment: Identifiable, Codable, Equatable, Hashable {
         self.relativeTime = relativeTime
         self.score = score
         self.depth = depth
+        self.isLiked = isLiked
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        author = try c.decodeIfPresent(String.self, forKey: .author) ?? "User"
+        handle = try c.decodeIfPresent(String.self, forKey: .handle) ?? author
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        relativeTime = try c.decodeIfPresent(String.self, forKey: .relativeTime) ?? "now"
+        score = try c.decodeIfPresent(Int.self, forKey: .score) ?? 0
+        depth = try c.decodeIfPresent(Int.self, forKey: .depth) ?? 0
+        isLiked = try c.decodeIfPresent(Bool.self, forKey: .isLiked) ?? false
     }
 }
 
@@ -253,8 +334,15 @@ struct SocialPost: Identifiable, Codable, Equatable, Hashable {
     var title: String?
     var body: String
     var imageURLString: String?
+    var mediaGalleryURLStrings: [String]
     var videoURLString: String?
     var videoDurationLabel: String?
+    var externalLinkURLString: String?
+    var externalLinkDomain: String?
+    var flairText: String?
+    var isSpoiler: Bool
+    var isNSFW: Bool
+    var isPinned: Bool
     var webURLString: String
     var likeCount: Int
     var commentCount: Int
@@ -266,10 +354,143 @@ struct SocialPost: Identifiable, Codable, Equatable, Hashable {
     var isRepostItem: Bool
     var comments: [SocialComment]
 
+    init(
+        id: String,
+        author: String,
+        handle: String,
+        isVerified: Bool = false,
+        avatarInitials: String,
+        avatarColorHex: String,
+        community: String? = nil,
+        relativeTime: String = "now",
+        title: String? = nil,
+        body: String,
+        imageURLString: String? = nil,
+        mediaGalleryURLStrings: [String] = [],
+        videoURLString: String? = nil,
+        videoDurationLabel: String? = nil,
+        externalLinkURLString: String? = nil,
+        externalLinkDomain: String? = nil,
+        flairText: String? = nil,
+        isSpoiler: Bool = false,
+        isNSFW: Bool = false,
+        isPinned: Bool = false,
+        webURLString: String,
+        likeCount: Int = 0,
+        commentCount: Int = 0,
+        repostCount: Int = 0,
+        isLiked: Bool = false,
+        isDownvoted: Bool = false,
+        isReposted: Bool = false,
+        isBookmarked: Bool = false,
+        isRepostItem: Bool = false,
+        comments: [SocialComment] = []
+    ) {
+        self.id = id
+        self.author = author
+        self.handle = handle
+        self.isVerified = isVerified
+        self.avatarInitials = avatarInitials
+        self.avatarColorHex = avatarColorHex
+        self.community = community
+        self.relativeTime = relativeTime
+        self.title = title
+        self.body = body
+        self.imageURLString = imageURLString
+        self.mediaGalleryURLStrings = mediaGalleryURLStrings
+        self.videoURLString = videoURLString
+        self.videoDurationLabel = videoDurationLabel
+        self.externalLinkURLString = externalLinkURLString
+        self.externalLinkDomain = externalLinkDomain
+        self.flairText = flairText
+        self.isSpoiler = isSpoiler
+        self.isNSFW = isNSFW
+        self.isPinned = isPinned
+        self.webURLString = webURLString
+        self.likeCount = likeCount
+        self.commentCount = commentCount
+        self.repostCount = repostCount
+        self.isLiked = isLiked
+        self.isDownvoted = isDownvoted
+        self.isReposted = isReposted
+        self.isBookmarked = isBookmarked
+        self.isRepostItem = isRepostItem
+        self.comments = comments
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        author = try c.decodeIfPresent(String.self, forKey: .author) ?? "User"
+        handle = try c.decodeIfPresent(String.self, forKey: .handle) ?? author
+        isVerified = try c.decodeIfPresent(Bool.self, forKey: .isVerified) ?? false
+        avatarInitials = try c.decodeIfPresent(String.self, forKey: .avatarInitials) ?? String(author.prefix(2)).uppercased()
+        avatarColorHex = try c.decodeIfPresent(String.self, forKey: .avatarColorHex) ?? "1d9bf0"
+        community = try c.decodeIfPresent(String.self, forKey: .community)
+        relativeTime = try c.decodeIfPresent(String.self, forKey: .relativeTime) ?? "now"
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+        imageURLString = try c.decodeIfPresent(String.self, forKey: .imageURLString)
+        mediaGalleryURLStrings = try c.decodeIfPresent([String].self, forKey: .mediaGalleryURLStrings) ?? []
+        videoURLString = try c.decodeIfPresent(String.self, forKey: .videoURLString)
+        videoDurationLabel = try c.decodeIfPresent(String.self, forKey: .videoDurationLabel)
+        externalLinkURLString = try c.decodeIfPresent(String.self, forKey: .externalLinkURLString)
+        externalLinkDomain = try c.decodeIfPresent(String.self, forKey: .externalLinkDomain)
+        flairText = try c.decodeIfPresent(String.self, forKey: .flairText)
+        isSpoiler = try c.decodeIfPresent(Bool.self, forKey: .isSpoiler) ?? false
+        isNSFW = try c.decodeIfPresent(Bool.self, forKey: .isNSFW) ?? false
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        webURLString = try c.decodeIfPresent(String.self, forKey: .webURLString) ?? AppBrand.primaryWebURLString
+        likeCount = try c.decodeIfPresent(Int.self, forKey: .likeCount) ?? 0
+        commentCount = try c.decodeIfPresent(Int.self, forKey: .commentCount) ?? 0
+        repostCount = try c.decodeIfPresent(Int.self, forKey: .repostCount) ?? 0
+        isLiked = try c.decodeIfPresent(Bool.self, forKey: .isLiked) ?? false
+        isDownvoted = try c.decodeIfPresent(Bool.self, forKey: .isDownvoted) ?? false
+        isReposted = try c.decodeIfPresent(Bool.self, forKey: .isReposted) ?? false
+        isBookmarked = try c.decodeIfPresent(Bool.self, forKey: .isBookmarked) ?? false
+        isRepostItem = try c.decodeIfPresent(Bool.self, forKey: .isRepostItem) ?? false
+        comments = try c.decodeIfPresent([SocialComment].self, forKey: .comments) ?? []
+    }
+
     var imageURL: URL? { imageURLString.flatMap(URL.init(string:)) }
     var videoURL: URL? { videoURLString.flatMap(URL.init(string:)) }
     var webURL: URL? { URL(string: webURLString) }
-    var hasMedia: Bool { imageURL != nil || videoURL != nil }
+    var externalLinkURL: URL? { externalLinkURLString.flatMap(URL.init(string:)) }
+
+    var allImageURLs: [URL] {
+        var urls: [URL] = []
+        var seen = Set<String>()
+        for raw in mediaGalleryURLStrings {
+            if seen.insert(raw).inserted, let url = URL(string: raw) {
+                urls.append(url)
+            }
+        }
+        if let single = imageURLString, seen.insert(single).inserted, let url = URL(string: single) {
+            if urls.isEmpty {
+                urls.append(url)
+            }
+        }
+        return urls
+    }
+
+    var hasMedia: Bool { videoURL != nil || !allImageURLs.isEmpty }
+    var isSensitive: Bool { isSpoiler || isNSFW }
+
+    var speakableSummary: String {
+        var parts: [String] = []
+        if let community, !community.isEmpty {
+            parts.append("From \(community).")
+        } else {
+            parts.append("From \(author).")
+        }
+        if let title, !title.isEmpty {
+            parts.append(title)
+        }
+        if !body.isEmpty && body != title {
+            parts.append(body)
+        }
+        return parts.joined(separator: " ")
+    }
 
     static func formatCount(_ count: Int) -> String {
         let absVal = abs(count)
@@ -300,6 +521,7 @@ struct SyncPayload: Codable {
     var settings: WatchQOLSettings
     var channels: [FeedChannel]
     var savedPosts: [SocialPost]?
+    var queuedPosts: [SocialPost]?
     var accounts: [AccountProfile]?
     var activeAccountID: UUID?
     var updatedAt: Date?
@@ -308,6 +530,7 @@ struct SyncPayload: Codable {
         settings: WatchQOLSettings,
         channels: [FeedChannel],
         savedPosts: [SocialPost]? = nil,
+        queuedPosts: [SocialPost]? = nil,
         accounts: [AccountProfile]? = nil,
         activeAccountID: UUID? = nil,
         updatedAt: Date? = Date()
@@ -315,6 +538,7 @@ struct SyncPayload: Codable {
         self.settings = settings
         self.channels = channels
         self.savedPosts = savedPosts
+        self.queuedPosts = queuedPosts
         self.accounts = accounts
         self.activeAccountID = activeAccountID
         self.updatedAt = updatedAt
@@ -325,6 +549,7 @@ struct SyncPayload: Codable {
         settings = try c.decodeIfPresent(WatchQOLSettings.self, forKey: .settings) ?? WatchQOLSettings()
         channels = try c.decodeIfPresent([FeedChannel].self, forKey: .channels) ?? []
         savedPosts = try c.decodeIfPresent([SocialPost].self, forKey: .savedPosts)
+        queuedPosts = try c.decodeIfPresent([SocialPost].self, forKey: .queuedPosts)
         accounts = try c.decodeIfPresent([AccountProfile].self, forKey: .accounts)
         activeAccountID = try c.decodeIfPresent(UUID.self, forKey: .activeAccountID)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
@@ -342,6 +567,15 @@ extension String {
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&#x27;", with: "'")
             .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&mdash;", with: "—")
+            .replacingOccurrences(of: "&ndash;", with: "–")
+    }
+
+    var strippingHTMLTags: String {
+        replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .unescapingHTMLEntities
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

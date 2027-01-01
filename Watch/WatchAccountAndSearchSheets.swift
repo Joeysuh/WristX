@@ -10,6 +10,10 @@ struct WatchAccountSheet: View {
     @State private var newHandle = ""
     @State private var newIsPrivateWeb = true
 
+    private var canCreateAccount: Bool {
+        !newLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -34,7 +38,7 @@ struct WatchAccountSheet: View {
                                         .foregroundStyle(.white)
                                 }
 
-                                VStack(alignment: .leading, spacing: 1) {
+                                VStack(alignment: .leading, spacing: 1.5) {
                                     Text(account.label)
                                         .font(.footnote.weight(.semibold))
                                         .foregroundStyle(.white)
@@ -43,6 +47,10 @@ struct WatchAccountSheet: View {
                                         .font(.system(size: 9.5))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                    Text("\(store.savedCount(for: account.id)) saved · \(store.searchHistoryCount(for: account.id)) Watch searches")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.secondary.opacity(0.85))
+                                        .lineLimit(1)
                                 }
 
                                 Spacer(minLength: 2)
@@ -50,7 +58,7 @@ struct WatchAccountSheet: View {
                                 if isActive {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.footnote)
-                                        .foregroundStyle(AppBrand.accentColor)
+                                        .foregroundStyle(store.settings.resolvedAccent)
                                 }
                             }
                         }
@@ -78,7 +86,7 @@ struct WatchAccountSheet: View {
                     } label: {
                         Label("Sign In / Switch Web Login", systemImage: "person.badge.key.fill")
                             .font(.footnote.weight(.medium))
-                            .foregroundStyle(AppBrand.accentColor)
+                            .foregroundStyle(store.settings.resolvedAccent)
                     }
                 } footer: {
                     Text(store.activeAccount.ephemeralWebSession
@@ -110,12 +118,31 @@ struct WatchAccountSheet: View {
                     } label: {
                         Label("Create & Switch", systemImage: "plus.circle.fill")
                             .font(.footnote.weight(.semibold))
+                            .foregroundStyle(canCreateAccount ? store.settings.resolvedAccent : .secondary)
                     }
-                    .tint(AppBrand.accentColor)
-                    .disabled(newLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .tint(store.settings.resolvedAccent)
+                    .disabled(!canCreateAccount)
                 }
             }
             .navigationTitle("Accounts")
+        }
+    }
+}
+
+private enum WatchSearchFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case photos = "Photos"
+    case videos = "Videos"
+    case saved = "Saved"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .all: return "line.3.horizontal.decrease"
+        case .photos: return "photo"
+        case .videos: return "play.rectangle.fill"
+        case .saved: return "bookmark.fill"
         }
     }
 }
@@ -126,6 +153,8 @@ struct WatchSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var query = ""
+    @State private var lastLiveQuery = ""
+    @State private var activeFilter: WatchSearchFilter = .all
     @State private var liveResults: [SocialPost] = []
     @State private var isSearching = false
     @State private var selectedPostID: String?
@@ -135,8 +164,66 @@ struct WatchSearchSheet: View {
     }
 
     private var displayedMatches: [SocialPost] {
+        let needle = trimmedQuery.lowercased()
+        if needle.isEmpty {
+            switch activeFilter {
+            case .all:
+                return []
+            case .photos:
+                return deduplicatedPool.filter { !$0.allImageURLs.isEmpty && $0.videoURL == nil }
+            case .videos:
+                return deduplicatedPool.filter { $0.videoURL != nil }
+            case .saved:
+                return store.savedPosts
+            }
+        }
+
+        switch activeFilter {
+        case .all:
+            return baseQueryMatches
+        case .photos:
+            return baseQueryMatches.filter { !$0.allImageURLs.isEmpty && $0.videoURL == nil }
+        case .videos:
+            return baseQueryMatches.filter { $0.videoURL != nil }
+        case .saved:
+            let savedIDs = Set(store.savedPosts.map(\.id))
+            var seen = Set<String>()
+            var combined: [SocialPost] = []
+            for post in store.savedPosts {
+                guard seen.insert(post.id).inserted else { continue }
+                if matchesQuery(post, needle: needle) {
+                    combined.append(post)
+                }
+            }
+            for post in liveResults where post.isBookmarked || savedIDs.contains(post.id) {
+                guard seen.insert(post.id).inserted else { continue }
+                combined.append(post)
+            }
+            return combined
+        }
+    }
+
+    private var baseQueryMatches: [SocialPost] {
         if !liveResults.isEmpty { return liveResults }
         return store.searchCachedPosts(query: trimmedQuery)
+    }
+
+    private var deduplicatedPool: [SocialPost] {
+        var seen = Set<String>()
+        var combined: [SocialPost] = []
+        for post in store.posts + store.savedPosts + store.queuedPosts {
+            if seen.insert(post.id).inserted {
+                combined.append(post)
+            }
+        }
+        return combined
+    }
+
+    private var matchesSectionTitle: String {
+        if activeFilter == .all {
+            return "Matches (\(displayedMatches.count))"
+        }
+        return "\(activeFilter.rawValue) (\(displayedMatches.count))"
     }
 
     var body: some View {
@@ -161,13 +248,14 @@ struct WatchSearchSheet: View {
                                     systemImage: "magnifyingglass"
                                 )
                                 .font(.footnote.weight(.semibold))
+                                .foregroundStyle(store.settings.resolvedAccent)
                                 Spacer()
                                 if isSearching {
                                     ProgressView().scaleEffect(0.65)
                                 }
                             }
                         }
-                        .tint(AppBrand.accentColor)
+                        .tint(store.settings.resolvedAccent)
 
                         if store.settings.hasLiveNativeSource {
                             Button {
@@ -200,22 +288,91 @@ struct WatchSearchSheet: View {
                     }
                 }
 
+                // Compact horizontal filter pills
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(WatchSearchFilter.allCases) { filter in
+                                let isSelected = activeFilter == filter
+                                Button {
+                                    if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                                    activeFilter = filter
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: filter.symbolName)
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                        Text(filter.rawValue)
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .foregroundStyle(isSelected ? store.settings.resolvedAccentForeground : .white.opacity(0.85))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule()
+                                            .fill(isSelected ? store.settings.resolvedAccent : Color(white: 0.16))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(isSelected ? .isSelected : .isButton)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 2))
+                    .listRowBackground(Color.clear)
+                }
+
                 if !displayedMatches.isEmpty {
-                    Section("Matches (\(displayedMatches.count))") {
+                    Section(matchesSectionTitle) {
                         ForEach(displayedMatches.prefix(12)) { post in
                             Button {
                                 selectedPostID = post.id
                             } label: {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 2.5) {
                                     Text(post.title ?? post.body)
                                         .font(.caption.weight(.medium))
                                         .lineLimit(2)
-                                    Text("\(post.community ?? post.author) · \(post.relativeTime)")
-                                        .font(.system(size: 9.5))
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 4) {
+                                        if post.videoURL != nil {
+                                            Image(systemName: "play.rectangle.fill")
+                                                .font(.system(size: 8.5))
+                                                .foregroundStyle(store.settings.resolvedAccent)
+                                        } else if !post.allImageURLs.isEmpty {
+                                            Image(systemName: "photo")
+                                                .font(.system(size: 8.5))
+                                                .foregroundStyle(store.settings.resolvedAccent)
+                                        }
+                                        if post.isBookmarked {
+                                            Image(systemName: "bookmark.fill")
+                                                .font(.system(size: 8.5))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text("\(post.community ?? post.author) · \(post.relativeTime)")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                         }
+                    }
+                } else if activeFilter != .all {
+                    Section(activeFilter.rawValue) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("No \(activeFilter.rawValue.lowercased()) matches")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button {
+                                if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                                activeFilter = .all
+                            } label: {
+                                Text("Show All")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(store.settings.resolvedAccent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.vertical, 2)
                     }
                 }
 
@@ -251,6 +408,11 @@ struct WatchSearchSheet: View {
                 }
             }
             .navigationTitle("Search")
+            .onChange(of: query) { _, _ in
+                if trimmedQuery != lastLiveQuery {
+                    liveResults = []
+                }
+            }
             .sheet(item: Binding(
                 get: { selectedPostID.map { SearchPostSelection(id: $0) } },
                 set: { selectedPostID = $0?.id }
@@ -260,6 +422,11 @@ struct WatchSearchSheet: View {
         }
     }
 
+    private func matchesQuery(_ post: SocialPost, needle: String) -> Bool {
+        let haystack = "\(post.title ?? "") \(post.body) \(post.author) \(post.handle) \(post.community ?? "")".lowercased()
+        return haystack.contains(needle)
+    }
+
     private func runSearch(_ raw: String) {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
@@ -267,6 +434,7 @@ struct WatchSearchSheet: View {
         store.recordLocalSearch(clean)
 
         if store.settings.hasLiveNativeSource {
+            lastLiveQuery = clean
             isSearching = true
             Task {
                 liveResults = await store.runLiveNativeSearch(query: clean)

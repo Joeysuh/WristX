@@ -14,7 +14,7 @@ enum AppBrand {
     static let inputHint = "e.g. @SpaceX, @NASA, or search term"
     static let apiTokenTitle = "X API v2 Token (Optional)"
     static let apiTokenPlaceholder = "Paste X OAuth2 / Bearer token"
-    static let apiSetupHint = "100% free via Live Web or your own Custom JSON feed URL. Optional official X API v2 token enables direct native reads/writes for this account."
+    static let apiSetupHint = "100% free via Live Web mode or any free RSS, Atom, or JSON Feed URL. Optional official X API v2 token enables direct native reads and writes for this account."
 
     static var defaultAccounts: [AccountProfile] {
         [
@@ -91,9 +91,10 @@ enum AppBrand {
             relativeTime: "2m",
             title: nil,
             body: "Liftoff of Falcon 9 carrying Crew-12 from Launch Complex 39A in Florida!",
-            imageURLString: "https://images-assets.nasa.gov/image/KSC-20260213-PH-SPX01_0001/KSC-20260213-PH-SPX01_0001~small.jpg",
+            imageURLString: "https://images-assets.nasa.gov/video/KSC-20260213-MH-CSH01-0001-CCP_SpaceX_Crew_12_Launch_Clips-M19013/KSC-20260213-MH-CSH01-0001-CCP_SpaceX_Crew_12_Launch_Clips-M19013~thumb.jpg",
             videoURLString: "https://images-assets.nasa.gov/video/KSC-20260213-MH-CSH01-0001-CCP_SpaceX_Crew_12_Launch_Clips-M19013/KSC-20260213-MH-CSH01-0001-CCP_SpaceX_Crew_12_Launch_Clips-M19013~mobile.mp4",
             videoDurationLabel: "2:23",
+            flairText: "Launch",
             webURLString: "https://x.com/SpaceX",
             likeCount: 48210,
             commentCount: 1412,
@@ -104,8 +105,8 @@ enum AppBrand {
             isBookmarked: false,
             isRepostItem: false,
             comments: [
-                SocialComment(author: "Marcus Chen", handle: "@marcus_orbit", text: "That night ignition plume lit up the entire coast!", relativeTime: "1m", score: 312),
-                SocialComment(author: "Elena Vance", handle: "@astroelena", text: "Clean MECO and stage separation as always.", relativeTime: "1m", score: 128)
+                SocialComment(id: "wx-c1-1", author: "Marcus Chen", handle: "@marcus_orbit", text: "That night ignition plume lit up the entire coast!", relativeTime: "1m", score: 312, depth: 0),
+                SocialComment(id: "wx-c1-2", author: "Elena Vance", handle: "@astroelena", text: "Clean MECO and stage separation as always.", relativeTime: "1m", score: 128, depth: 1)
             ]
         ),
         SocialPost(
@@ -118,10 +119,15 @@ enum AppBrand {
             community: nil,
             relativeTime: "14m",
             title: nil,
-            body: "The Crab Nebula in deep infrared — a composite from Webb and Hubble revealing glowing filaments of gas 6,500 light-years away.",
-            imageURLString: "https://pbs.twimg.com/media/HPIGsX5WcAE0ilP.jpg?format=jpg&name=small",
+            body: "Two deep-space classics side by side: the glowing filaments of the Crab Nebula 6,500 light-years away and the expanding shell of the Bubble Nebula captured by Hubble. Swipe to compare both frames.",
+            imageURLString: "https://upload.wikimedia.org/wikipedia/commons/thumb/0/00/Crab_Nebula.jpg/960px-Crab_Nebula.jpg",
+            mediaGalleryURLStrings: [
+                "https://upload.wikimedia.org/wikipedia/commons/thumb/0/00/Crab_Nebula.jpg/960px-Crab_Nebula.jpg",
+                "https://images-assets.nasa.gov/image/GSFC_20171208_Archive_e000382/GSFC_20171208_Archive_e000382~small.jpg"
+            ],
             videoURLString: nil,
             videoDurationLabel: nil,
+            flairText: "Gallery",
             webURLString: "https://x.com/NASA",
             likeCount: 72400,
             commentCount: 890,
@@ -132,7 +138,7 @@ enum AppBrand {
             isBookmarked: false,
             isRepostItem: false,
             comments: [
-                SocialComment(author: "DeepSky Lab", handle: "@deepskylab", text: "Tap the photo and spin the Digital Crown to zoom into the pulsar core.", relativeTime: "9m", score: 420)
+                SocialComment(id: "wx-c2-1", author: "DeepSky Lab", handle: "@deepskylab", text: "Swipe to the second image and turn the Digital Crown to zoom into the Bubble Nebula shockfront.", relativeTime: "9m", score: 420, depth: 0)
             ]
         ),
         SocialPost(
@@ -149,6 +155,7 @@ enum AppBrand {
             imageURLString: "https://images-assets.nasa.gov/video/GSFC_20160426_SDO_m12224_SolarFlare/GSFC_20160426_SDO_m12224_SolarFlare~thumb.jpg",
             videoURLString: "https://images-assets.nasa.gov/video/GSFC_20160426_SDO_m12224_SolarFlare/GSFC_20160426_SDO_m12224_SolarFlare~mobile.mp4",
             videoDurationLabel: "1:19",
+            flairText: "Solar",
             webURLString: "https://x.com/NASASun",
             likeCount: 19300,
             commentCount: 412,
@@ -159,7 +166,69 @@ enum AppBrand {
             isBookmarked: false,
             isRepostItem: false,
             comments: [
-                SocialComment(author: "Aurora Watch", handle: "@aurorawatchca", text: "Northern lights forecast looking strong across Canada this week!", relativeTime: "18m", score: 205)
+                SocialComment(id: "wx-c3-1", author: "Aurora Watch", handle: "@aurorawatchca", text: "Northern lights forecast looking strong across Canada this week!", relativeTime: "18m", score: 205, depth: 0)
+            ]
+        ),
+        SocialPost(
+            id: "wx-preview-4",
+            author: "Orbit Notes",
+            handle: "@OrbitNotes",
+            isVerified: false,
+            avatarInitials: "ON",
+            avatarColorHex: "7c3aed",
+            community: nil,
+            relativeTime: "48m",
+            title: "Season Finale Breakdown: The Relay Signal Twist",
+            body: "Major finale spoiler ahead. The distress beacon repeating from Europa was not sent by the first survey crew — it was bounced back from the station's own drift telemetry seven years earlier, explaining why every timestamp shifted by exactly 41 minutes.",
+            imageURLString: nil,
+            videoURLString: nil,
+            videoDurationLabel: nil,
+            flairText: "Spoiler",
+            isSpoiler: true,
+            webURLString: "https://x.com/explore",
+            likeCount: 8640,
+            commentCount: 624,
+            repostCount: 1180,
+            isLiked: false,
+            isDownvoted: false,
+            isReposted: false,
+            isBookmarked: false,
+            isRepostItem: false,
+            comments: [
+                SocialComment(id: "wx-c4-1", author: "Maya Lin", handle: "@mayalin_sf", text: "That explains why the flight recorder checksum matched episode one word for word. Brilliant foreshadowing.", relativeTime: "41m", score: 518, depth: 0),
+                SocialComment(id: "wx-c4-2", author: "Orbit Notes", handle: "@OrbitNotes", text: "Exactly! If you rewatch the airlock scene in episode three, the 41-minute offset is already visible on the navigation display.", relativeTime: "36m", score: 342, depth: 1),
+                SocialComment(id: "wx-c4-3", author: "Devon Park", handle: "@devonpark", text: "Just scrubbed back to verify and it is right there in the top corner. Wild attention to detail.", relativeTime: "24m", score: 164, depth: 2),
+                SocialComment(id: "wx-c4-4", author: "Claire Moreau", handle: "@clairem", text: "The soundtrack cue fading out right before the reveal was perfection.", relativeTime: "15m", score: 97, depth: 0)
+            ]
+        ),
+        SocialPost(
+            id: "wx-preview-5",
+            author: "NASA Webb",
+            handle: "@NASAWebb",
+            isVerified: true,
+            avatarInitials: "NW",
+            avatarColorHex: "0284c7",
+            community: nil,
+            relativeTime: "1h",
+            title: "How Webb's Infrared Mirrors Peer Through Galactic Dust",
+            body: "Full mission overview covering Webb's gold-coated beryllium mirror segments, cryogenic sunshield, and latest deep-field spectroscopy targets.",
+            imageURLString: "https://images-assets.nasa.gov/image/PIA15416/PIA15416~small.jpg",
+            videoURLString: nil,
+            videoDurationLabel: nil,
+            externalLinkURLString: "https://science.nasa.gov/mission/webb/",
+            externalLinkDomain: "science.nasa.gov",
+            flairText: "Deep Dive",
+            webURLString: "https://x.com/NASAWebb",
+            likeCount: 14920,
+            commentCount: 308,
+            repostCount: 2740,
+            isLiked: false,
+            isDownvoted: false,
+            isReposted: false,
+            isBookmarked: false,
+            isRepostItem: false,
+            comments: [
+                SocialComment(id: "wx-c5-1", author: "Optics Daily", handle: "@opticsdaily", text: "The five-layer tennis-court sunshield keeping instruments below 40 Kelvin is still my favorite piece of aerospace engineering.", relativeTime: "42m", score: 189, depth: 0)
             ]
         )
     ]
