@@ -77,6 +77,19 @@ final class FeedAPIClient {
         return try decodeXTweetsResponse(data, quality: settings.mediaQuality)
     }
 
+    func searchPosts(query: String, settings: WatchQOLSettings) async throws -> [SocialPost] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let searchChannel = FeedChannel(
+            title: trimmed,
+            query: trimmed,
+            webURLString: AppBrand.searchWebURL(query: trimmed)?.absoluteString ?? AppBrand.primaryWebURLString,
+            symbolName: "magnifyingglass"
+        )
+        let page = try await fetchFeed(channel: searchChannel, settings: settings, cursor: nil)
+        return page.posts
+    }
+
     func fetchComments(for post: SocialPost, settings: WatchQOLSettings) async throws -> [SocialComment] {
         let token = settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty, !post.id.hasPrefix("wx-preview"), !post.id.hasPrefix("local-") else {

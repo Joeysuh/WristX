@@ -196,7 +196,7 @@ struct PostDetailWatchView: View {
                             Button {
                                 webLauncher.open(
                                     url: webURL,
-                                    ephemeral: !store.settings.staySignedInWeb,
+                                    ephemeral: store.shouldUseEphemeralWebSession,
                                     hapticsEnabled: store.settings.hapticsEnabled
                                 )
                             } label: {

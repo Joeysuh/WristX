@@ -8,6 +8,8 @@ struct WatchRootView: View {
     @State private var activeIndex: Int = 0
     @State private var visibleCompactIDs: [String] = []
     @State private var showingMenu = false
+    @State private var showingAccounts = false
+    @State private var showingSearch = false
     @State private var showingCompose = false
     @State private var selectedPostID: String?
     @State private var zoomPhoto: PhotoURLItem?
@@ -39,6 +41,10 @@ struct WatchRootView: View {
                 activeIndex = max(0, newCount - 1)
             }
         }
+        .onChange(of: store.activeAccountID) { _, _ in
+            activeIndex = 0
+            visibleCompactIDs = []
+        }
         .onChange(of: activeIndex) { _, newIndex in
             store.prefetchMedia(around: newIndex)
             if store.hasMorePages && newIndex >= max(0, store.visiblePosts.count - 2) {
@@ -46,7 +52,22 @@ struct WatchRootView: View {
             }
         }
         .sheet(isPresented: $showingMenu) {
-            WatchMenuSheet()
+            WatchMenuSheet(
+                onOpenAccounts: {
+                    showingMenu = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { showingAccounts = true }
+                },
+                onOpenSearch: {
+                    showingMenu = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { showingSearch = true }
+                }
+            )
+        }
+        .sheet(isPresented: $showingAccounts) {
+            WatchAccountSheet()
+        }
+        .sheet(isPresented: $showingSearch) {
+            WatchSearchSheet()
         }
         .sheet(isPresented: $showingCompose) {
             QuickComposeWatchSheet()
@@ -89,19 +110,25 @@ struct WatchRootView: View {
     }
 
     private var topChromeBar: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Button {
                 if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
                 showingMenu = true
             } label: {
                 HStack(spacing: 4) {
-                    BrandMarkView(size: 11.5)
+                    if store.isLoading {
+                        ProgressView()
+                            .scaleEffect(0.55)
+                            .frame(width: 12, height: 12)
+                    } else {
+                        BrandMarkView(size: 11.5)
+                    }
                     Text(store.activeChannel.title)
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
+                        .font(.system(size: 7.5, weight: .bold))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 7)
@@ -113,50 +140,59 @@ struct WatchRootView: View {
                 )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Switch feed or open settings")
+            .accessibilityLabel("Feeds and settings")
 
             Spacer(minLength: 2)
 
-            if store.settings.viewStyle == .bigCard && !store.visiblePosts.isEmpty {
-                Text("\(min(activeIndex + 1, store.visiblePosts.count))/\(store.visiblePosts.count)")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-
+            // 1-tap Account Switcher badge
             Button {
                 if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
-                Task { await store.refreshFeed() }
+                showingAccounts = true
             } label: {
-                if store.isLoading {
-                    ProgressView()
-                        .scaleEffect(0.62)
-                        .frame(width: 24, height: 24)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color(white: 0.14)))
+                ZStack {
+                    Circle()
+                        .fill(Color(hex: store.activeAccount.colorHex))
+                        .frame(width: 22, height: 22)
+                    Text(store.activeAccount.badgeInitial)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
                 }
+                .overlay(
+                    Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7)
+                )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Refresh feed")
+            .accessibilityLabel("Switch account, current \(store.activeAccount.label)")
 
+            // 1-tap Watch-Only Search
+            Button {
+                if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
+                showingSearch = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(Color(white: 0.15)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Watch-only search")
+
+            // 1-tap Compose
             Button {
                 if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
                 showingCompose = true
             } label: {
                 Image(systemName: "square.and.pencil")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 24, height: 24)
+                    .frame(width: 22, height: 22)
                     .background(Circle().fill(AppBrand.accentColor))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Compose new post")
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 7)
         .padding(.top, 2)
     }
 
@@ -279,12 +315,72 @@ private struct WatchMenuSheet: View {
     @EnvironmentObject private var webLauncher: WatchWebLauncher
     @Environment(\.dismiss) private var dismiss
 
+    let onOpenAccounts: () -> Void
+    let onOpenSearch: () -> Void
+
     @State private var newChannelText = ""
     @State private var selectedSavedPostID: String?
 
     var body: some View {
         NavigationStack {
             List {
+                Section("Quick Actions") {
+                    Button {
+                        onOpenAccounts()
+                    } label: {
+                        HStack(spacing: 8) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color(hex: store.activeAccount.colorHex))
+                                    .frame(width: 20, height: 20)
+                                Text(store.activeAccount.badgeInitial)
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Account: \(store.activeAccount.label)")
+                                    .font(.footnote.weight(.semibold))
+                                Text("Switch or add profile")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Button {
+                        onOpenSearch()
+                    } label: {
+                        Label("Watch-Only Search", systemImage: "magnifyingglass")
+                            .font(.footnote.weight(.medium))
+                    }
+
+                    Button {
+                        dismiss()
+                        Task { await store.refreshFeed() }
+                    } label: {
+                        Label("Refresh Feed", systemImage: "arrow.clockwise")
+                            .font(.footnote.weight(.medium))
+                    }
+
+                    Button {
+                        let targetURL = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString)
+                        if let targetURL {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                webLauncher.open(
+                                    url: targetURL,
+                                    ephemeral: store.shouldUseEphemeralWebSession,
+                                    hapticsEnabled: store.settings.hapticsEnabled
+                                )
+                            }
+                        }
+                    } label: {
+                        Label("Live \(AppBrand.platformName) Web (Free)", systemImage: "safari")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(AppBrand.accentColor)
+                    }
+                }
+
                 Section("Feeds") {
                     ForEach(store.channels) { channel in
                         Button {
@@ -398,25 +494,7 @@ private struct WatchMenuSheet: View {
                     }
                 }
 
-                Section("Tools") {
-                    Button {
-                        let targetURL = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString)
-                        if let targetURL {
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                                webLauncher.open(
-                                    url: targetURL,
-                                    ephemeral: !store.settings.staySignedInWeb,
-                                    hapticsEnabled: store.settings.hapticsEnabled
-                                )
-                            }
-                        }
-                    } label: {
-                        Label("Open Live \(AppBrand.platformName) Web", systemImage: "safari")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(AppBrand.accentColor)
-                    }
-
+                Section("Storage") {
                     Button {
                         store.clearMediaAndFeedCache()
                         if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.success) }
@@ -468,7 +546,7 @@ private struct QuickComposeWatchSheet: View {
                     TextField("Dictate or type...", text: $draft)
                 } footer: {
                     HStack {
-                        Text("Dictation, Scribble, or iPhone keyboard")
+                        Text("As \(store.activeAccount.label)")
                         Spacer()
                         Text("\(remaining)")
                             .monospacedDigit()
@@ -494,7 +572,7 @@ private struct QuickComposeWatchSheet: View {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                                 webLauncher.open(
                                     url: url,
-                                    ephemeral: false,
+                                    ephemeral: store.shouldUseEphemeralWebSession,
                                     hapticsEnabled: store.settings.hapticsEnabled
                                 )
                             }

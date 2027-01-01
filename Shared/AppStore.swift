@@ -7,10 +7,13 @@ final class AppStore: NSObject, ObservableObject {
     @Published var settings: WatchQOLSettings {
         didSet {
             if settings != oldValue {
+                syncCredentialsBackToActiveAccountIfNeeded()
                 recomputeVisiblePosts()
             }
         }
     }
+    @Published var accounts: [AccountProfile]
+    @Published var activeAccountID: UUID
     @Published var channels: [FeedChannel]
     @Published var activeChannel: FeedChannel
     @Published var posts: [SocialPost] {
@@ -20,6 +23,8 @@ final class AppStore: NSObject, ObservableObject {
     }
     @Published private(set) var visiblePosts: [SocialPost] = []
     @Published var savedPosts: [SocialPost]
+    /// Strictly device-local & account-local search history. NEVER sent over WatchConnectivity!
+    @Published private(set) var localSearches: [DeviceSearchEntry] = []
     @Published var isLoading = false
     @Published var isLoadingMore = false
     @Published var hasMorePages = false
@@ -38,21 +43,59 @@ final class AppStore: NSObject, ObservableObject {
     private var toastDismissTask: Task<Void, Never>?
     private var diskSaveTask: Task<Void, Never>?
     private var isApplyingRemoteContext = false
+    private var isSwitchingAccount = false
 
     private let settingsKey = "\(AppBrand.storagePrefix).settings"
+    private let accountsKey = "\(AppBrand.storagePrefix).accounts"
+    private let activeAccountKey = "\(AppBrand.storagePrefix).activeAccountID"
     private let channelsKey = "\(AppBrand.storagePrefix).channels"
     private let savedKey = "\(AppBrand.storagePrefix).saved"
-    private let cacheFilename = "\(AppBrand.storagePrefix).feedcache.json"
     private let contextKey = "sync_payload_v2"
+
+    var activeAccount: AccountProfile {
+        accounts.first(where: { $0.id == activeAccountID }) ?? accounts[0]
+    }
+
+    /// True if the active account isolates its Live Web session (Alt / Guest / Private) or user disabled Stay Signed In.
+    var shouldUseEphemeralWebSession: Bool {
+        activeAccount.ephemeralWebSession || !settings.staySignedInWeb
+    }
 
     override init() {
         let defaults = UserDefaults.standard
-        let loadedSettings: WatchQOLSettings
+
+        var loadedSettings: WatchQOLSettings
         if let data = defaults.data(forKey: "\(AppBrand.storagePrefix).settings"),
            let decoded = try? JSONDecoder().decode(WatchQOLSettings.self, from: data) {
             loadedSettings = decoded
         } else {
             loadedSettings = WatchQOLSettings()
+        }
+
+        var loadedAccounts: [AccountProfile]
+        if let data = defaults.data(forKey: "\(AppBrand.storagePrefix).accounts"),
+           let decoded = try? JSONDecoder().decode([AccountProfile].self, from: data),
+           !decoded.isEmpty {
+            loadedAccounts = decoded
+        } else {
+            loadedAccounts = AppBrand.defaultAccounts
+            // Seamless v2.1 -> v2.2 migration of any existing token/feed URL into Main account
+            loadedAccounts[0].apiToken = loadedSettings.apiToken
+            loadedAccounts[0].customFeedURL = loadedSettings.customFeedURL
+        }
+
+        let resolvedActiveID: UUID
+        if let rawID = defaults.string(forKey: "\(AppBrand.storagePrefix).activeAccountID"),
+           let uuid = UUID(uuidString: rawID),
+           loadedAccounts.contains(where: { $0.id == uuid }) {
+            resolvedActiveID = uuid
+        } else {
+            resolvedActiveID = loadedAccounts[0].id
+        }
+
+        if let currentAcc = loadedAccounts.first(where: { $0.id == resolvedActiveID }) {
+            loadedSettings.apiToken = currentAcc.apiToken
+            loadedSettings.customFeedURL = currentAcc.customFeedURL
         }
 
         let loadedChannels: [FeedChannel]
@@ -64,19 +107,20 @@ final class AppStore: NSObject, ObservableObject {
             loadedChannels = AppBrand.defaultChannels
         }
 
-        let loadedSaved: [SocialPost]
-        if let data = defaults.data(forKey: "\(AppBrand.storagePrefix).saved"),
-           let decoded = try? JSONDecoder().decode([SocialPost].self, from: data) {
-            loadedSaved = decoded
-        } else {
-            loadedSaved = []
-        }
+        let loadedSaved = Self.loadSavedPosts(accountID: resolvedActiveID, fallbackKey: "\(AppBrand.storagePrefix).saved")
+        let loadedCache = Self.loadDiskCache(filename: Self.cacheFilename(for: resolvedActiveID))
+            ?? Self.loadDiskCache(filename: "\(AppBrand.storagePrefix).feedcache.json")
+            ?? AppBrand.previewPosts
+        let loadedSearches = Self.loadLocalSearches(accountID: resolvedActiveID)
 
         self.settings = loadedSettings
+        self.accounts = loadedAccounts
+        self.activeAccountID = resolvedActiveID
         self.channels = loadedChannels
         self.activeChannel = loadedChannels[0]
         self.savedPosts = loadedSaved
-        self.posts = Self.loadDiskCache(filename: "\(AppBrand.storagePrefix).feedcache.json") ?? AppBrand.previewPosts
+        self.posts = loadedCache
+        self.localSearches = loadedSearches
         super.init()
         self.recomputeVisiblePosts()
         self.prefetchMedia(around: 0)
@@ -96,6 +140,171 @@ final class AppStore: NSObject, ObservableObject {
             }
             return true
         }
+    }
+
+    private func syncCredentialsBackToActiveAccountIfNeeded() {
+        guard !isSwitchingAccount, !isApplyingRemoteContext else { return }
+        if let idx = accounts.firstIndex(where: { $0.id == activeAccountID }) {
+            if accounts[idx].apiToken != settings.apiToken || accounts[idx].customFeedURL != settings.customFeedURL {
+                accounts[idx].apiToken = settings.apiToken
+                accounts[idx].customFeedURL = settings.customFeedURL
+            }
+        }
+    }
+
+    // MARK: - Multi-Account Switching
+
+    func switchAccount(to id: UUID) {
+        guard let target = accounts.first(where: { $0.id == id }), target.id != activeAccountID else { return }
+        isSwitchingAccount = true
+        defer { isSwitchingAccount = false }
+
+        activeAccountID = target.id
+        settings.apiToken = target.apiToken
+        settings.customFeedURL = target.customFeedURL
+        nextCursor = nil
+        hasMorePages = false
+        lastTestResult = nil
+
+        // Swap per-account offline cache, bookmarks, and strictly device-local search history
+        savedPosts = Self.loadSavedPosts(accountID: target.id, fallbackKey: nil)
+        posts = Self.loadDiskCache(filename: Self.cacheFilename(for: target.id)) ?? AppBrand.previewPosts
+        localSearches = Self.loadLocalSearches(accountID: target.id)
+        recomputeVisiblePosts()
+        prefetchMedia(around: 0)
+
+        persistAndSync(immediate: true)
+        showToast("Switched to \(target.label) (\(target.modeLabel))", isError: false)
+    }
+
+    func addAccount(
+        label: String,
+        handle: String,
+        colorHex: String,
+        apiToken: String = "",
+        customFeedURL: String = "",
+        ephemeralWebSession: Bool = true
+    ) {
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanLabel.isEmpty else { return }
+        let defaultHandle = AppBrand.platformName == "X"
+            ? "@\(cleanLabel.lowercased().replacingOccurrences(of: " ", with: ""))"
+            : "u/\(cleanLabel.lowercased().replacingOccurrences(of: " ", with: ""))"
+        let cleanHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = AccountProfile(
+            label: cleanLabel,
+            handle: cleanHandle.isEmpty ? defaultHandle : cleanHandle,
+            colorHex: colorHex,
+            apiToken: apiToken.trimmingCharacters(in: .whitespacesAndNewlines),
+            customFeedURL: customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            ephemeralWebSession: ephemeralWebSession
+        )
+        accounts.append(profile)
+        switchAccount(to: profile.id)
+    }
+
+    func updateActiveAccount(label: String, handle: String, colorHex: String, ephemeralWebSession: Bool) {
+        guard let idx = accounts.firstIndex(where: { $0.id == activeAccountID }) else { return }
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanLabel.isEmpty { accounts[idx].label = cleanLabel }
+        let cleanHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanHandle.isEmpty { accounts[idx].handle = cleanHandle }
+        accounts[idx].colorHex = colorHex
+        accounts[idx].ephemeralWebSession = ephemeralWebSession
+        persistAndSync(immediate: true)
+    }
+
+    func deleteAccount(id: UUID) {
+        guard accounts.count > 1 else { return }
+        let wasActive = (id == activeAccountID)
+        accounts.removeAll { $0.id == id }
+        // Clean up deleted account's device-local searches & saved posts
+        UserDefaults.standard.removeObject(forKey: Self.localSearchKey(for: id))
+        UserDefaults.standard.removeObject(forKey: Self.savedKey(for: id))
+        if let url = Self.cacheURL(filename: Self.cacheFilename(for: id)) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if wasActive, let first = accounts.first {
+            switchAccount(to: first.id)
+        } else {
+            persistAndSync(immediate: true)
+        }
+    }
+
+    // MARK: - Device-Isolated Search (NEVER synced between Watch & iPhone)
+
+    func recordLocalSearch(_ rawQuery: String) {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        localSearches.removeAll { $0.query.caseInsensitiveCompare(trimmed) == .orderedSame }
+        localSearches.insert(DeviceSearchEntry(query: trimmed), at: 0)
+        if localSearches.count > 25 {
+            localSearches = Array(localSearches.prefix(25))
+        }
+        persistLocalSearches()
+    }
+
+    func removeLocalSearch(at offsets: IndexSet) {
+        for idx in offsets.sorted(by: >) where localSearches.indices.contains(idx) {
+            localSearches.remove(at: idx)
+        }
+        persistLocalSearches()
+    }
+
+    func clearLocalSearches() {
+        localSearches = []
+        persistLocalSearches()
+        showToast("Cleared device search history", isError: false)
+    }
+
+    func searchCachedPosts(query: String) -> [SocialPost] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return [] }
+        var seen = Set<String>()
+        var combined: [SocialPost] = []
+        for post in posts + savedPosts {
+            guard seen.insert(post.id).inserted else { continue }
+            let haystack = "\(post.title ?? "") \(post.body) \(post.author) \(post.handle) \(post.community ?? "")".lowercased()
+            if haystack.contains(needle) {
+                combined.append(post)
+            }
+        }
+        return combined
+    }
+
+    func runLiveNativeSearch(query: String) async -> [SocialPost] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        recordLocalSearch(trimmed)
+        guard settings.hasLiveNativeSource else {
+            return searchCachedPosts(query: trimmed)
+        }
+        do {
+            let results = try await client.searchPosts(query: trimmed, settings: settings)
+            return results.isEmpty ? searchCachedPosts(query: trimmed) : results
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return searchCachedPosts(query: trimmed)
+        }
+    }
+
+    private func persistLocalSearches() {
+        let key = Self.localSearchKey(for: activeAccountID)
+        if let data = try? JSONEncoder().encode(localSearches) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    private static func localSearchKey(for accountID: UUID) -> String {
+        "\(AppBrand.storagePrefix).deviceOnly.searches.\(accountID.uuidString)"
+    }
+
+    private static func loadLocalSearches(accountID: UUID) -> [DeviceSearchEntry] {
+        guard let data = UserDefaults.standard.data(forKey: localSearchKey(for: accountID)),
+              let decoded = try? JSONDecoder().decode([DeviceSearchEntry].self, from: data) else {
+            return []
+        }
+        return decoded
     }
 
     // MARK: - Feed & Pagination
@@ -124,7 +333,7 @@ final class AppStore: NSObject, ObservableObject {
             prefetchMedia(around: 0)
 
             if !settings.hasLiveNativeSource {
-                showToast("Preview feed · Connect API in iPhone app or tap Live Web", isError: false)
+                showToast("Preview · Tap Live Web in Menu for free live \(AppBrand.platformName)", isError: false)
             } else {
                 showToast("Updated \(merged.count) posts", isError: false)
             }
@@ -171,7 +380,6 @@ final class AppStore: NSObject, ObservableObject {
             let loaded = try await client.fetchComments(for: target, settings: settings)
             guard !loaded.isEmpty else { return }
             mutatePost(id: postID) { p in
-                // Keep any locally posted comments not yet returned by API
                 let loadedIds = Set(loaded.map(\.id))
                 let localOnly = p.comments.filter { !loadedIds.contains($0.id) && $0.relativeTime == "now" }
                 p.comments = localOnly + loaded
@@ -179,7 +387,7 @@ final class AppStore: NSObject, ObservableObject {
             scheduleDiskCacheSave(posts)
             persistSaved()
         } catch {
-            // Keep existing comments silently if comment endpoint is rate-limited
+            // Keep cached comments silently
         }
     }
 
@@ -330,7 +538,7 @@ final class AppStore: NSObject, ObservableObject {
             copy.isBookmarked = true
             savedPosts.removeAll { $0.id == copy.id }
             savedPosts.insert(copy, at: 0)
-            showToast("Saved offline & syncing to iPhone", isError: false)
+            showToast("Saved to \(activeAccount.label)", isError: false)
         } else {
             savedPosts.removeAll { $0.id == postID }
             showToast("Removed from Saved", isError: false)
@@ -365,8 +573,8 @@ final class AppStore: NSObject, ObservableObject {
         guard !trimmed.isEmpty, let targetPost = findPost(id: postID) else { return false }
 
         let comment = SocialComment(
-            author: AppBrand.platformName == "X" ? "You" : "u/you",
-            handle: AppBrand.platformName == "X" ? "@you" : "u/you",
+            author: activeAccount.handle,
+            handle: activeAccount.handle,
             text: trimmed,
             relativeTime: "now",
             score: 1,
@@ -383,7 +591,6 @@ final class AppStore: NSObject, ObservableObject {
             try await client.sendReply(to: targetPost, text: trimmed, settings: settings)
             return true
         } catch {
-            // Roll back optimistic comment on live API failure
             mutatePost(id: postID) { p in
                 p.comments.removeAll { $0.id == comment.id }
                 p.commentCount = max(0, p.commentCount - 1)
@@ -404,11 +611,11 @@ final class AppStore: NSObject, ObservableObject {
             let cleanDest = destination.trimmingCharacters(in: .whitespacesAndNewlines)
             let localPost = SocialPost(
                 id: isX ? "local-\(UUID().uuidString)" : "t3_local_\(UUID().uuidString)",
-                author: isX ? "You" : "u/you",
-                handle: isX ? "@you" : (cleanDest.isEmpty ? "r/reddit" : cleanDest),
+                author: activeAccount.label,
+                handle: activeAccount.handle,
                 isVerified: false,
-                avatarInitials: "YO",
-                avatarColorHex: "22c55e",
+                avatarInitials: activeAccount.badgeInitial,
+                avatarColorHex: activeAccount.colorHex,
                 community: isX ? nil : (cleanDest.isEmpty ? "r/reddit" : cleanDest),
                 relativeTime: "now",
                 title: isX ? nil : trimmed,
@@ -429,7 +636,7 @@ final class AppStore: NSObject, ObservableObject {
             )
             posts.insert(localPost, at: 0)
             scheduleDiskCacheSave(posts)
-            showToast("Posted!", isError: false)
+            showToast("Posted as \(activeAccount.label)", isError: false)
             return true
         } catch {
             showToast(error.localizedDescription, isError: true)
@@ -480,25 +687,36 @@ final class AppStore: NSObject, ObservableObject {
 
     func clearMediaAndFeedCache() {
         WatchImageCache.shared.clearAll()
-        if let url = Self.cacheURL(filename: cacheFilename) {
-            try? FileManager.default.removeItem(at: url)
+        for acc in accounts {
+            if let url = Self.cacheURL(filename: Self.cacheFilename(for: acc.id)) {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
         showToast("Media cache cleared", isError: false)
     }
 
     func resetDefaults() {
         settings = WatchQOLSettings()
+        accounts = AppBrand.defaultAccounts
+        activeAccountID = accounts[0].id
         channels = AppBrand.defaultChannels
         activeChannel = channels[0]
+        localSearches = []
+        persistLocalSearches()
         persistAndSync(immediate: true)
     }
 
     func persistAndSync(immediate: Bool = false) {
         guard !isApplyingRemoteContext else { return }
+        syncCredentialsBackToActiveAccountIfNeeded()
         let defaults = UserDefaults.standard
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: settingsKey)
         }
+        if let data = try? JSONEncoder().encode(accounts) {
+            defaults.set(data, forKey: accountsKey)
+        }
+        defaults.set(activeAccountID.uuidString, forKey: activeAccountKey)
         if let data = try? JSONEncoder().encode(channels) {
             defaults.set(data, forKey: channelsKey)
         }
@@ -518,17 +736,39 @@ final class AppStore: NSObject, ObservableObject {
         }
     }
 
+    private static func savedKey(for accountID: UUID) -> String {
+        "\(AppBrand.storagePrefix).saved.\(accountID.uuidString)"
+    }
+
+    private static func loadSavedPosts(accountID: UUID, fallbackKey: String?) -> [SocialPost] {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: savedKey(for: accountID)),
+           let decoded = try? JSONDecoder().decode([SocialPost].self, from: data) {
+            return decoded
+        }
+        if let fallbackKey,
+           let data = defaults.data(forKey: fallbackKey),
+           let decoded = try? JSONDecoder().decode([SocialPost].self, from: data) {
+            return decoded
+        }
+        return []
+    }
+
     private func persistSaved() {
         if let data = try? JSONEncoder().encode(Array(savedPosts.prefix(30))) {
-            UserDefaults.standard.set(data, forKey: savedKey)
+            UserDefaults.standard.set(data, forKey: Self.savedKey(for: activeAccountID))
         }
     }
 
-    // MARK: - Background Offline Disk Cache
+    // MARK: - Background Per-Account Offline Disk Cache
+
+    private static func cacheFilename(for accountID: UUID) -> String {
+        "\(AppBrand.storagePrefix).feedcache.\(accountID.uuidString).json"
+    }
 
     private func scheduleDiskCacheSave(_ items: [SocialPost]) {
         let snapshot = Array(items.prefix(35))
-        let filename = cacheFilename
+        let filename = Self.cacheFilename(for: activeAccountID)
         diskSaveTask?.cancel()
         diskSaveTask = Task.detached(priority: .utility) {
             guard !Task.isCancelled,
@@ -554,7 +794,7 @@ final class AppStore: NSObject, ObservableObject {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(filename)
     }
 
-    // MARK: - WatchConnectivity
+    // MARK: - WatchConnectivity (Deliberately EXCLUDES device-local searches!)
 
     func activateConnectivityIfNeeded() {
         guard !sessionActivated, WCSession.isSupported() else { return }
@@ -573,7 +813,6 @@ final class AppStore: NSObject, ObservableObject {
             return
         }
         hasPendingSync = false
-        // Keep payload well under WatchConnectivity's 64 KB applicationContext limit
         let compactSaved = savedPosts.prefix(15).map { post -> SocialPost in
             var slim = post
             slim.comments = Array(post.comments.prefix(3))
@@ -583,6 +822,8 @@ final class AppStore: NSObject, ObservableObject {
             settings: settings,
             channels: channels,
             savedPosts: Array(compactSaved),
+            accounts: accounts,
+            activeAccountID: activeAccountID,
             updatedAt: Date()
         )
         guard let data = try? JSONEncoder().encode(payload) else { return }
@@ -602,7 +843,24 @@ final class AppStore: NSObject, ObservableObject {
         isApplyingRemoteContext = true
         defer { isApplyingRemoteContext = false }
 
+        if let incomingAccounts = payload.accounts, !incomingAccounts.isEmpty {
+            accounts = incomingAccounts
+            if let incomingActive = payload.activeAccountID,
+               accounts.contains(where: { $0.id == incomingActive }) {
+                activeAccountID = incomingActive
+            } else if !accounts.contains(where: { $0.id == activeAccountID }) {
+                activeAccountID = accounts[0].id
+            }
+            // Reload THIS device's own isolated searches for the active account — never overwritten by counterpart!
+            localSearches = Self.loadLocalSearches(accountID: activeAccountID)
+        }
+
         settings = payload.settings
+        if let active = accounts.first(where: { $0.id == activeAccountID }) {
+            settings.apiToken = active.apiToken
+            settings.customFeedURL = active.customFeedURL
+        }
+
         if !payload.channels.isEmpty {
             channels = payload.channels
             if !channels.contains(where: { $0.id == activeChannel.id }) {
@@ -617,8 +875,11 @@ final class AppStore: NSObject, ObservableObject {
             }
             persistSaved()
         }
+
         let defaults = UserDefaults.standard
         if let sData = try? JSONEncoder().encode(settings) { defaults.set(sData, forKey: settingsKey) }
+        if let aData = try? JSONEncoder().encode(accounts) { defaults.set(aData, forKey: accountsKey) }
+        defaults.set(activeAccountID.uuidString, forKey: activeAccountKey)
         if let cData = try? JSONEncoder().encode(channels) { defaults.set(cData, forKey: channelsKey) }
         syncStatus = "Synced"
     }

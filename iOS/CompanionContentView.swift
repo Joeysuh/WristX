@@ -6,6 +6,8 @@ struct CompanionContentView: View {
     @State private var newChannelInput = ""
     @State private var newMuteWord = ""
     @State private var newQuickReply = ""
+    @State private var phoneSearchInput = ""
+    @State private var showingAddAccount = false
     @State private var channelError: String?
     @State private var cacheUsageLabel = WatchImageCache.shared.formattedDiskUsage()
 
@@ -27,16 +29,16 @@ struct CompanionContentView: View {
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text("\(AppBrand.appName)")
+                                Text(AppBrand.appName)
                                     .font(.headline)
-                                Text("v2.1")
+                                Text("v2.2")
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(Capsule().fill(AppBrand.accentColor.opacity(0.18)))
                                     .foregroundStyle(AppBrand.accentColor)
                             }
-                            Text("Zero-URL-bar native Watch client. Settings, feeds, quick replies, and saved posts sync automatically.")
+                            Text("Free standalone Watch client with multi-account switching and strictly separate Watch vs iPhone searches.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -47,7 +49,7 @@ struct CompanionContentView: View {
                         store.persistAndSync(immediate: true)
                     } label: {
                         HStack {
-                            Label("Sync Now to Apple Watch", systemImage: "arrow.triangle.2.circlepath")
+                            Label("Sync Accounts & Settings to Watch", systemImage: "arrow.triangle.2.circlepath")
                             Spacer()
                             Text(store.syncStatus)
                                 .font(.caption.weight(.medium))
@@ -57,21 +59,143 @@ struct CompanionContentView: View {
                     .tint(AppBrand.accentColor)
                 }
 
+                // Multi-Account Switcher & Profile Manager
                 Section {
-                    SecureField(AppBrand.apiTokenPlaceholder, text: $store.settings.apiToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    ForEach(store.accounts) { account in
+                        let isActive = account.id == store.activeAccountID
+                        Button {
+                            store.switchAccount(to: account.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(hex: account.colorHex))
+                                        .frame(width: 30, height: 30)
+                                    Text(account.badgeInitial)
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.white)
+                                }
 
-                    TextField("Custom JSON Feed URL (optional)", text: $store.settings.customFeedURL)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(account.label)
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text("\(account.handle) · \(account.modeLabel)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Spacer()
+
+                                if isActive {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(AppBrand.accentColor)
+                                }
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        let ids = offsets.compactMap { store.accounts.indices.contains($0) ? store.accounts[$0].id : nil }
+                        for id in ids {
+                            store.deleteAccount(id: id)
+                        }
+                    }
+
+                    Button {
+                        showingAddAccount = true
+                    } label: {
+                        Label("Add Account Profile", systemImage: "person.badge.plus")
+                    }
+                    .tint(AppBrand.accentColor)
+                } header: {
+                    Text("Accounts (Tap to Switch)")
+                } footer: {
+                    Text("Each account keeps its own bookmarks, feed cache, optional feed URL/token, and isolated private web session option.")
+                }
+
+                // iPhone-Only Search (strictly isolated from Apple Watch!)
+                Section {
+                    HStack {
+                        TextField("Search \(AppBrand.platformName) on iPhone...", text: $phoneSearchInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onSubmit {
+                                store.recordLocalSearch(phoneSearchInput)
+                            }
+
+                        if let url = AppBrand.searchWebURL(query: phoneSearchInput),
+                           !phoneSearchInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Link(destination: url) {
+                                Text("Go")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .simultaneousGesture(TapGesture().onEnded {
+                                store.recordLocalSearch(phoneSearchInput)
+                            })
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppBrand.accentColor)
+                        }
+                    }
+
+                    ForEach(store.localSearches) { entry in
+                        HStack {
+                            Image(systemName: "iphone")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let url = AppBrand.searchWebURL(query: entry.query) {
+                                Link(entry.query, destination: url)
+                                    .foregroundStyle(.primary)
+                            } else {
+                                Text(entry.query)
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        store.removeLocalSearch(at: offsets)
+                    }
+
+                    if !store.localSearches.isEmpty {
+                        Button(role: .destructive) {
+                            store.clearLocalSearches()
+                        } label: {
+                            Label("Clear iPhone Search History", systemImage: "trash")
+                        }
+                    }
+                } header: {
+                    Text("iPhone Search (Separate from Watch)")
+                } footer: {
+                    Text("iPhone searches are stored only on this iPhone for \(store.activeAccount.label) and are never synced with Apple Watch searches.")
+                }
+
+                // Active Account Feed Source (Free Live Web / Custom JSON / Optional API Token)
+                Section {
+                    Toggle("Isolated Private Web Session", isOn: Binding(
+                        get: { store.activeAccount.ephemeralWebSession },
+                        set: { newVal in
+                            let acc = store.activeAccount
+                            store.updateActiveAccount(
+                                label: acc.label,
+                                handle: acc.handle,
+                                colorHex: acc.colorHex,
+                                ephemeralWebSession: newVal
+                            )
+                        }
+                    ))
+
+                    TextField("Custom JSON Feed URL (free, optional)", text: $store.settings.customFeedURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+
+                    SecureField(AppBrand.apiTokenPlaceholder, text: $store.settings.apiToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
 
                     Button {
                         Task { await store.testAPIConnection() }
                     } label: {
                         HStack {
-                            Label("Test Live Connection", systemImage: "bolt.horizontal.circle")
+                            Label("Test Native Feed Connection", systemImage: "bolt.horizontal.circle")
                             Spacer()
                             if store.isTestingConnection {
                                 ProgressView()
@@ -91,7 +215,7 @@ struct CompanionContentView: View {
                         }
                     }
                 } header: {
-                    Text(AppBrand.apiTokenTitle)
+                    Text("\(store.activeAccount.label) — Feed Source")
                 } footer: {
                     Text(AppBrand.apiSetupHint)
                 }
@@ -130,7 +254,7 @@ struct CompanionContentView: View {
                         Toggle("Hide Reposts", isOn: $store.settings.hideReposts)
                     }
                     Toggle("Haptic Clicks", isOn: $store.settings.hapticsEnabled)
-                    Toggle("Stay Signed In (Live Web Fallback)", isOn: $store.settings.staySignedInWeb)
+                    Toggle("Stay Signed In (Main Live Web)", isOn: $store.settings.staySignedInWeb)
                 }
 
                 Section("Pinned Watch Feeds") {
@@ -229,7 +353,7 @@ struct CompanionContentView: View {
                 }
 
                 if !store.savedPosts.isEmpty {
-                    Section("Saved from Watch (\(store.savedPosts.count))") {
+                    Section("Saved from Watch — \(store.activeAccount.label) (\(store.savedPosts.count))") {
                         ForEach(store.savedPosts) { post in
                             HStack(alignment: .top, spacing: 10) {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -284,6 +408,9 @@ struct CompanionContentView: View {
             .onChange(of: store.settings) { _, _ in
                 store.persistAndSync(immediate: false)
             }
+            .sheet(isPresented: $showingAddAccount) {
+                AddAccountSheet()
+            }
         }
     }
 
@@ -295,5 +422,82 @@ struct CompanionContentView: View {
         }
         store.addChannel(parsed)
         newChannelInput = ""
+    }
+}
+
+private struct AddAccountSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var label = ""
+    @State private var handle = ""
+    @State private var selectedHex = AccountProfile.paletteHexes[2]
+    @State private var customFeedURL = ""
+    @State private var apiToken = ""
+    @State private var ephemeralWeb = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Profile") {
+                    TextField("Account Name (e.g. Alt, Work)", text: $label)
+                    TextField(AppBrand.platformName == "X" ? "@handle (optional)" : "u/username (optional)", text: $handle)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    HStack(spacing: 10) {
+                        Text("Badge Color")
+                        Spacer()
+                        ForEach(AccountProfile.paletteHexes, id: \.self) { hex in
+                            Button {
+                                selectedHex = hex
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: hex))
+                                    .frame(width: 22, height: 22)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(Color.white, lineWidth: selectedHex == hex ? 2.5 : 0)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Section {
+                    Toggle("Isolated Private Web Session", isOn: $ephemeralWeb)
+                    TextField("Custom JSON Feed URL (optional)", text: $customFeedURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    SecureField(AppBrand.apiTokenPlaceholder, text: $apiToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } footer: {
+                    Text("Turn on Isolated Private Web Session for alt/guest accounts so Live Web logins never collide with your primary account.")
+                }
+            }
+            .navigationTitle("Add Account")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add") {
+                        store.addAccount(
+                            label: label,
+                            handle: handle,
+                            colorHex: selectedHex,
+                            apiToken: apiToken,
+                            customFeedURL: customFeedURL,
+                            ephemeralWebSession: ephemeralWeb
+                        )
+                        dismiss()
+                    }
+                    .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }

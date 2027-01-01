@@ -77,6 +77,70 @@ enum MediaQualityMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct AccountProfile: Identifiable, Codable, Equatable, Hashable {
+    static let paletteHexes = ["1d9bf0", "ff4500", "a855f7", "22c55e", "ec4899", "f59e0b", "64748b"]
+
+    var id: UUID
+    var label: String
+    var handle: String
+    var colorHex: String
+    var apiToken: String
+    var customFeedURL: String
+    /// When true, Live Web opens in an isolated ephemeral session so cookies never mix with your primary account.
+    var ephemeralWebSession: Bool
+
+    init(
+        id: UUID = UUID(),
+        label: String,
+        handle: String,
+        colorHex: String,
+        apiToken: String = "",
+        customFeedURL: String = "",
+        ephemeralWebSession: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.handle = handle
+        self.colorHex = colorHex
+        self.apiToken = apiToken
+        self.customFeedURL = customFeedURL
+        self.ephemeralWebSession = ephemeralWebSession
+    }
+
+    var badgeInitial: String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return "A" }
+        return String(first).uppercased()
+    }
+
+    var hasLiveNativeSource: Bool {
+        !apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        !customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var modeLabel: String {
+        if !customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Custom JSON"
+        }
+        if !apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Live API"
+        }
+        return ephemeralWebSession ? "Private Web" : "Live Web"
+    }
+}
+
+struct DeviceSearchEntry: Identifiable, Codable, Equatable, Hashable {
+    var id: UUID
+    var query: String
+    var createdAt: Date
+
+    init(id: UUID = UUID(), query: String, createdAt: Date = Date()) {
+        self.id = id
+        self.query = query
+        self.createdAt = createdAt
+    }
+}
+
 struct WatchQOLSettings: Codable, Equatable {
     static let defaultQuickReplies = ["Great post", "Agreed", "Incredible", "Thanks"]
 
@@ -91,11 +155,11 @@ struct WatchQOLSettings: Codable, Equatable {
     var hapticsEnabled: Bool = true
     var mutedKeywords: [String] = []
     var quickReplies: [String] = WatchQOLSettings.defaultQuickReplies
-    /// Optional official API token (X API v2 OAuth2/Bearer or Reddit OAuth). Stored locally in app sandbox & synced via WatchConnectivity.
+    /// Active account's optional official API token (synced from active AccountProfile).
     var apiToken: String = ""
-    /// Optional custom HTTPS JSON feed endpoint returning an array of SocialPost objects.
+    /// Active account's optional custom HTTPS JSON feed URL (synced from active AccountProfile).
     var customFeedURL: String = ""
-    /// Whether the fallback web session keeps login cookies.
+    /// Whether the fallback web session keeps login cookies for non-ephemeral accounts.
     var staySignedInWeb: Bool = true
 
     var hasLiveNativeSource: Bool {
@@ -231,21 +295,28 @@ struct ConnectionTestResult {
     let latencyMs: Int
 }
 
+/// Synced via WatchConnectivity. Device-local searches are intentionally EXCLUDED so iPhone & Watch searches remain 100% separate.
 struct SyncPayload: Codable {
     var settings: WatchQOLSettings
     var channels: [FeedChannel]
     var savedPosts: [SocialPost]?
+    var accounts: [AccountProfile]?
+    var activeAccountID: UUID?
     var updatedAt: Date?
 
     init(
         settings: WatchQOLSettings,
         channels: [FeedChannel],
         savedPosts: [SocialPost]? = nil,
+        accounts: [AccountProfile]? = nil,
+        activeAccountID: UUID? = nil,
         updatedAt: Date? = Date()
     ) {
         self.settings = settings
         self.channels = channels
         self.savedPosts = savedPosts
+        self.accounts = accounts
+        self.activeAccountID = activeAccountID
         self.updatedAt = updatedAt
     }
 
@@ -254,12 +325,13 @@ struct SyncPayload: Codable {
         settings = try c.decodeIfPresent(WatchQOLSettings.self, forKey: .settings) ?? WatchQOLSettings()
         channels = try c.decodeIfPresent([FeedChannel].self, forKey: .channels) ?? []
         savedPosts = try c.decodeIfPresent([SocialPost].self, forKey: .savedPosts)
+        accounts = try c.decodeIfPresent([AccountProfile].self, forKey: .accounts)
+        activeAccountID = try c.decodeIfPresent(UUID.self, forKey: .activeAccountID)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 }
 
 extension String {
-    /// Cleanly decodes common HTML entities found in social API responses.
     var unescapingHTMLEntities: String {
         guard contains("&") else { return self }
         return self

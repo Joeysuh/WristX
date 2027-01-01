@@ -7,13 +7,30 @@ enum AppBrand {
     static let storagePrefix = "wristx.v2"
     static let callbackScheme = "wristx"
     static let primaryWebURLString = "https://x.com/home"
+    static let loginWebURLString = "https://x.com/i/flow/login"
     static let composeBlankURLString = "https://x.com/compose/post"
     static let accentColor = Color(red: 0.11, green: 0.61, blue: 0.94)
     static let inputPlaceholder = "@handle or topic"
     static let inputHint = "e.g. @SpaceX, @NASA, or search term"
     static let apiTokenTitle = "X API v2 Token (Optional)"
     static let apiTokenPlaceholder = "Paste X OAuth2 / Bearer token"
-    static let apiSetupHint = "Add an X API v2 OAuth2 User Token (or Bearer Token) for your live zero-URL-bar native feed, or add a custom JSON feed URL. Without a token, WristX shows a local preview + 1-tap Live Web mode."
+    static let apiSetupHint = "100% free via Live Web or your own Custom JSON feed URL. Optional official X API v2 token enables direct native reads/writes for this account."
+
+    static var defaultAccounts: [AccountProfile] {
+        [
+            AccountProfile(label: "Main", handle: "@main", colorHex: "1d9bf0", ephemeralWebSession: false),
+            AccountProfile(label: "Alt", handle: "@alt", colorHex: "a855f7", ephemeralWebSession: true),
+            AccountProfile(label: "Guest", handle: "Private", colorHex: "64748b", ephemeralWebSession: true)
+        ]
+    }
+
+    static func searchWebURL(query: String) -> URL? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return URL(string: "https://x.com/explore") }
+        var comps = URLComponents(string: "https://x.com/search")
+        comps?.queryItems = [URLQueryItem(name: "q", value: trimmed), URLQueryItem(name: "src", value: "typed_query")]
+        return comps?.url
+    }
 
     static let defaultChannels: [FeedChannel] = [
         FeedChannel(title: "For You", query: "home", webURLString: "https://x.com/home", symbolName: "sparkles"),
