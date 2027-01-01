@@ -129,7 +129,7 @@ enum AppBrand {
             relativeTime: "31m",
             title: nil,
             body: "M-class solar flare erupting off the Sun's limb captured by the Solar Dynamics Observatory.",
-            imageURLString: nil,
+            imageURLString: "https://images-assets.nasa.gov/video/GSFC_20160426_SDO_m12224_SolarFlare/GSFC_20160426_SDO_m12224_SolarFlare~thumb.jpg",
             videoURLString: "https://images-assets.nasa.gov/video/GSFC_20160426_SDO_m12224_SolarFlare/GSFC_20160426_SDO_m12224_SolarFlare~mobile.mp4",
             videoDurationLabel: "1:19",
             webURLString: "https://x.com/NASASun",

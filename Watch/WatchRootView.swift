@@ -6,6 +6,7 @@ struct WatchRootView: View {
     @EnvironmentObject private var webLauncher: WatchWebLauncher
 
     @State private var activeIndex: Int = 0
+    @State private var visibleCompactIDs: [String] = []
     @State private var showingMenu = false
     @State private var showingCompose = false
     @State private var selectedPostID: String?
@@ -16,10 +17,18 @@ struct WatchRootView: View {
             Color.black.ignoresSafeArea()
 
             feedContent
-                .padding(.top, 30)
+                .padding(.top, 31)
 
-            topChromeBar
+            VStack(spacing: 4) {
+                topChromeBar
+
+                if let toast = store.toastMessage {
+                    toastPill(toast, isError: store.toastIsError)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
         }
+        .animation(.easeOut(duration: 0.2), value: store.toastMessage)
         .task {
             if store.settings.hasLiveNativeSource {
                 await store.refreshFeed()
@@ -28,6 +37,12 @@ struct WatchRootView: View {
         .onChange(of: store.visiblePosts.count) { _, newCount in
             if activeIndex >= newCount {
                 activeIndex = max(0, newCount - 1)
+            }
+        }
+        .onChange(of: activeIndex) { _, newIndex in
+            store.prefetchMedia(around: newIndex)
+            if store.hasMorePages && newIndex >= max(0, store.visiblePosts.count - 2) {
+                Task { await store.loadMoreIfNeeded() }
             }
         }
         .sheet(isPresented: $showingMenu) {
@@ -43,35 +58,71 @@ struct WatchRootView: View {
             PostDetailWatchView(postID: selection.id)
         }
         .sheet(item: $zoomPhoto) { photo in
-            ZoomablePhotoSheet(url: photo.url, caption: "")
+            ZoomablePhotoSheet(url: photo.url, caption: photo.caption)
         }
     }
 
+    private func toastPill(_ text: String, isError: Bool) -> some View {
+        Button {
+            store.dismissToast()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(isError ? Color(red: 1.0, green: 0.45, blue: 0.45) : AppBrand.accentColor)
+                Text(text)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(isError ? Color(red: 0.35, green: 0.08, blue: 0.08).opacity(0.95) : Color(white: 0.14).opacity(0.95))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6))
+            )
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+
     private var topChromeBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Button {
                 if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
                 showingMenu = true
             } label: {
                 HStack(spacing: 4) {
-                    Circle()
-                        .fill(AppBrand.accentColor)
-                        .frame(width: 7, height: 7)
+                    BrandMarkView(size: 11.5)
                     Text(store.activeChannel.title)
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 4)
-                .background(Capsule().fill(Color(white: 0.14)))
+                .background(
+                    Capsule()
+                        .fill(Color(white: 0.14))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+                )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Switch feed or open settings")
 
             Spacer(minLength: 2)
+
+            if store.settings.viewStyle == .bigCard && !store.visiblePosts.isEmpty {
+                Text("\(min(activeIndex + 1, store.visiblePosts.count))/\(store.visiblePosts.count)")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
 
             Button {
                 if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
@@ -79,29 +130,31 @@ struct WatchRootView: View {
             } label: {
                 if store.isLoading {
                     ProgressView()
-                        .scaleEffect(0.65)
+                        .scaleEffect(0.62)
                         .frame(width: 24, height: 24)
                 } else {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.9))
                         .frame(width: 24, height: 24)
                         .background(Circle().fill(Color(white: 0.14)))
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Refresh feed")
 
             Button {
                 if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.click) }
                 showingCompose = true
             } label: {
                 Image(systemName: "square.and.pencil")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 24, height: 24)
                     .background(Circle().fill(AppBrand.accentColor))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Compose new post")
         }
         .padding(.horizontal, 8)
         .padding(.top, 2)
@@ -121,7 +174,7 @@ struct WatchRootView: View {
                     store.settings.mediaOnly = false
                     store.settings.hideReposts = false
                     store.settings.mutedKeywords = []
-                    store.persistAndSync()
+                    store.persistAndSync(immediate: true)
                 }
                 .font(.caption)
                 .tint(AppBrand.accentColor)
@@ -139,33 +192,75 @@ struct WatchRootView: View {
                         onRepost: { store.toggleRepost(postID: post.id) },
                         onBookmark: { store.toggleBookmark(postID: post.id) },
                         onOpenDetail: { selectedPostID = post.id },
-                        onOpenPhoto: { zoomPhoto = PhotoURLItem(url: $0) }
+                        onOpenPhoto: { url, caption in zoomPhoto = PhotoURLItem(url: url, caption: caption) }
                     )
                     .tag(index)
+                }
+
+                if store.hasMorePages {
+                    VStack(spacing: 8) {
+                        if store.isLoadingMore {
+                            ProgressView()
+                            Text("Loading more...")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button {
+                                Task { await store.loadMoreIfNeeded() }
+                            } label: {
+                                Label("Load More Posts", systemImage: "arrow.down.circle.fill")
+                                    .font(.footnote.weight(.semibold))
+                            }
+                            .tint(AppBrand.accentColor)
+                        }
+                    }
+                    .tag(items.count)
                 }
             }
             .tabViewStyle(.verticalPage)
         } else {
             ScrollView {
                 LazyVStack(spacing: 8) {
-                    if let banner = store.statusBanner {
-                        Text(banner)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                    }
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, post in
+                        let activeCompactID = visibleCompactIDs.first ?? items.first?.id
                         PostCardView(
                             post: post,
-                            isActive: index == 0,
+                            isActive: post.id == activeCompactID,
                             settings: store.settings,
                             onLike: { store.toggleLike(postID: post.id) },
                             onDownvote: { store.toggleDownvote(postID: post.id) },
                             onRepost: { store.toggleRepost(postID: post.id) },
                             onBookmark: { store.toggleBookmark(postID: post.id) },
                             onOpenDetail: { selectedPostID = post.id },
-                            onOpenPhoto: { zoomPhoto = PhotoURLItem(url: $0) }
+                            onOpenPhoto: { url, caption in zoomPhoto = PhotoURLItem(url: url, caption: caption) }
                         )
+                        .onAppear {
+                            if !visibleCompactIDs.contains(post.id) {
+                                visibleCompactIDs.append(post.id)
+                            }
+                            store.prefetchMedia(around: index)
+                            if store.hasMorePages && index >= items.count - 2 {
+                                Task { await store.loadMoreIfNeeded() }
+                            }
+                        }
+                        .onDisappear {
+                            visibleCompactIDs.removeAll { $0 == post.id }
+                        }
+                    }
+
+                    if store.hasMorePages {
+                        Button {
+                            Task { await store.loadMoreIfNeeded() }
+                        } label: {
+                            if store.isLoadingMore {
+                                ProgressView()
+                            } else {
+                                Label("Load More", systemImage: "arrow.down.circle")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .tint(AppBrand.accentColor)
+                        .padding(.vertical, 6)
                     }
                 }
                 .padding(.horizontal, 4)
@@ -227,6 +322,7 @@ private struct WatchMenuSheet: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(newChannelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel("Add feed")
                     }
                 }
 
@@ -238,9 +334,30 @@ private struct WatchMenuSheet: View {
                     }
                     .font(.footnote)
 
+                    if AppBrand.platformName == "Reddit" {
+                        Picker("Sort By", selection: $store.settings.sortOrder) {
+                            ForEach(FeedSortOrder.allCases) { order in
+                                Text(order.label).tag(order)
+                            }
+                        }
+                        .font(.footnote)
+                        .onChange(of: store.settings.sortOrder) { _, _ in
+                            if store.settings.hasLiveNativeSource {
+                                Task { await store.refreshFeed() }
+                            }
+                        }
+                    }
+
                     Picker("Text Size", selection: $store.settings.textSize) {
                         ForEach(FeedTextSize.allCases) { sz in
                             Text(sz.label).tag(sz)
+                        }
+                    }
+                    .font(.footnote)
+
+                    Picker("Media", selection: $store.settings.mediaQuality) {
+                        ForEach(MediaQualityMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
                         }
                     }
                     .font(.footnote)
@@ -275,16 +392,23 @@ private struct WatchMenuSheet: View {
                                 }
                             }
                         }
+                        .onDelete { offsets in
+                            store.removeSavedPost(at: offsets)
+                        }
                     }
                 }
 
-                Section("Live Web Fallback") {
+                Section("Tools") {
                     Button {
                         let targetURL = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString)
                         if let targetURL {
                             dismiss()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                                webLauncher.open(url: targetURL, ephemeral: !store.settings.staySignedInWeb)
+                                webLauncher.open(
+                                    url: targetURL,
+                                    ephemeral: !store.settings.staySignedInWeb,
+                                    hapticsEnabled: store.settings.hapticsEnabled
+                                )
                             }
                         }
                     } label: {
@@ -292,11 +416,20 @@ private struct WatchMenuSheet: View {
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(AppBrand.accentColor)
                     }
+
+                    Button {
+                        store.clearMediaAndFeedCache()
+                        if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.success) }
+                    } label: {
+                        Label("Clear Cache (\(WatchImageCache.shared.formattedDiskUsage()))", systemImage: "trash")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .navigationTitle(AppBrand.appName)
             .onChange(of: store.settings) { _, _ in
-                store.persistAndSync()
+                store.persistAndSync(immediate: false)
             }
             .sheet(item: Binding(
                 get: { selectedSavedPostID.map { PostSelection(id: $0) } },
@@ -317,6 +450,9 @@ private struct QuickComposeWatchSheet: View {
     @State private var destination = ""
     @State private var isPosting = false
 
+    private var maxLength: Int { AppBrand.platformName == "X" ? 280 : 300 }
+    private var remaining: Int { maxLength - draft.count }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -331,7 +467,13 @@ private struct QuickComposeWatchSheet: View {
                 Section {
                     TextField("Dictate or type...", text: $draft)
                 } footer: {
-                    Text("Uses Apple Watch Dictation, Scribble, Watch keyboard, or iPhone keyboard.")
+                    HStack {
+                        Text("Dictation, Scribble, or iPhone keyboard")
+                        Spacer()
+                        Text("\(remaining)")
+                            .monospacedDigit()
+                            .foregroundStyle(remaining < 0 ? .red : .secondary)
+                    }
                 }
 
                 Button(isPosting ? "Posting..." : "Post Now") {
@@ -343,18 +485,24 @@ private struct QuickComposeWatchSheet: View {
                             if ok {
                                 if store.settings.hapticsEnabled { WKInterfaceDevice.current().play(.success) }
                                 dismiss()
+                            } else if store.settings.hapticsEnabled {
+                                WKInterfaceDevice.current().play(.failure)
                             }
                         } else if let url = AppBrand.composeWebURL(text: draft, destination: destination) {
                             isPosting = false
                             dismiss()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                                webLauncher.open(url: url, ephemeral: false)
+                                webLauncher.open(
+                                    url: url,
+                                    ephemeral: false,
+                                    hapticsEnabled: store.settings.hapticsEnabled
+                                )
                             }
                         }
                     }
                 }
                 .tint(AppBrand.accentColor)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPosting)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || remaining < 0 || isPosting)
             }
             .navigationTitle("New Post")
         }

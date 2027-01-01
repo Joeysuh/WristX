@@ -84,7 +84,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="latest"
-          NOTES="Standalone Apple Watch X scroller (**WristX.ipa**) — auto-opens x.com/home, stays signed in, WatchBridge-ready, built free on GitHub Actions macOS."
+          NOTES="WristX v2.1.0 — Full-screen zero-URL-bar native watchOS 10+ X client (**WristX.ipa**) with hardware-downsampled image cache, muted autoplay AVPlayer that preserves AirPods audio & pauses on wrist-down, double-tap to like, Crown+Drag photo zoom, live pagination & replies, custom quick replies, Data Saver mode, and iPhone companion sync."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "WristX Latest IPA" --notes "${NOTES}"
             gh release upload "${TAG}" build/WristX.ipa --clobber

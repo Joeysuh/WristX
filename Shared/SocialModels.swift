@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 enum FeedViewStyle: String, Codable, CaseIterable, Identifiable {
     case bigCard = "bigCard"
@@ -30,16 +31,67 @@ enum FeedTextSize: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum FeedSortOrder: String, Codable, CaseIterable, Identifiable {
+    case hot = "hot"
+    case new = "new"
+    case top = "top"
+    case rising = "rising"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .hot: return "Hot"
+        case .new: return "New"
+        case .top: return "Top"
+        case .rising: return "Rising"
+        }
+    }
+}
+
+enum MediaQualityMode: String, Codable, CaseIterable, Identifiable {
+    case auto = "auto"
+    case dataSaver = "dataSaver"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto (Crisp)"
+        case .dataSaver: return "Data Saver"
+        }
+    }
+
+    var cardImageMaxPixels: CGFloat {
+        switch self {
+        case .auto: return 480
+        case .dataSaver: return 300
+        }
+    }
+
+    var preferredVideoPeakBitRate: Double {
+        switch self {
+        case .auto: return 850_000
+        case .dataSaver: return 350_000
+        }
+    }
+}
+
 struct WatchQOLSettings: Codable, Equatable {
+    static let defaultQuickReplies = ["Great post", "Agreed", "Incredible", "Thanks"]
+
     var viewStyle: FeedViewStyle = .bigCard
     var textSize: FeedTextSize = .regular
+    var sortOrder: FeedSortOrder = .hot
+    var mediaQuality: MediaQualityMode = .auto
     var autoPlayVideos: Bool = true
     var mutedByDefault: Bool = true
     var mediaOnly: Bool = false
     var hideReposts: Bool = false
     var hapticsEnabled: Bool = true
     var mutedKeywords: [String] = []
-    /// Optional official API token (X API v2 OAuth2/Bearer token). Stored locally in app sandbox & synced via WatchConnectivity.
+    var quickReplies: [String] = WatchQOLSettings.defaultQuickReplies
+    /// Optional official API token (X API v2 OAuth2/Bearer or Reddit OAuth). Stored locally in app sandbox & synced via WatchConnectivity.
     var apiToken: String = ""
     /// Optional custom HTTPS JSON feed endpoint returning an array of SocialPost objects.
     var customFeedURL: String = ""
@@ -49,6 +101,27 @@ struct WatchQOLSettings: Codable, Equatable {
     var hasLiveNativeSource: Bool {
         !apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
         !customFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        viewStyle = try c.decodeIfPresent(FeedViewStyle.self, forKey: .viewStyle) ?? .bigCard
+        textSize = try c.decodeIfPresent(FeedTextSize.self, forKey: .textSize) ?? .regular
+        sortOrder = try c.decodeIfPresent(FeedSortOrder.self, forKey: .sortOrder) ?? .hot
+        mediaQuality = try c.decodeIfPresent(MediaQualityMode.self, forKey: .mediaQuality) ?? .auto
+        autoPlayVideos = try c.decodeIfPresent(Bool.self, forKey: .autoPlayVideos) ?? true
+        mutedByDefault = try c.decodeIfPresent(Bool.self, forKey: .mutedByDefault) ?? true
+        mediaOnly = try c.decodeIfPresent(Bool.self, forKey: .mediaOnly) ?? false
+        hideReposts = try c.decodeIfPresent(Bool.self, forKey: .hideReposts) ?? false
+        hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
+        mutedKeywords = try c.decodeIfPresent([String].self, forKey: .mutedKeywords) ?? []
+        let decodedReplies = try c.decodeIfPresent([String].self, forKey: .quickReplies) ?? Self.defaultQuickReplies
+        quickReplies = decodedReplies.isEmpty ? Self.defaultQuickReplies : decodedReplies
+        apiToken = try c.decodeIfPresent(String.self, forKey: .apiToken) ?? ""
+        customFeedURL = try c.decodeIfPresent(String.self, forKey: .customFeedURL) ?? ""
+        staySignedInWeb = try c.decodeIfPresent(Bool.self, forKey: .staySignedInWeb) ?? true
     }
 }
 
@@ -147,7 +220,68 @@ struct SocialPost: Identifiable, Codable, Equatable, Hashable {
     }
 }
 
+struct FeedPage {
+    let posts: [SocialPost]
+    let nextCursor: String?
+}
+
+struct ConnectionTestResult {
+    let ok: Bool
+    let summary: String
+    let latencyMs: Int
+}
+
 struct SyncPayload: Codable {
     var settings: WatchQOLSettings
     var channels: [FeedChannel]
+    var savedPosts: [SocialPost]?
+    var updatedAt: Date?
+
+    init(
+        settings: WatchQOLSettings,
+        channels: [FeedChannel],
+        savedPosts: [SocialPost]? = nil,
+        updatedAt: Date? = Date()
+    ) {
+        self.settings = settings
+        self.channels = channels
+        self.savedPosts = savedPosts
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        settings = try c.decodeIfPresent(WatchQOLSettings.self, forKey: .settings) ?? WatchQOLSettings()
+        channels = try c.decodeIfPresent([FeedChannel].self, forKey: .channels) ?? []
+        savedPosts = try c.decodeIfPresent([SocialPost].self, forKey: .savedPosts)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
+    }
+}
+
+extension String {
+    /// Cleanly decodes common HTML entities found in social API responses.
+    var unescapingHTMLEntities: String {
+        guard contains("&") else { return self }
+        return self
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+    }
+}
+
+extension Color {
+    init(hex: String) {
+        var cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("#") { cleaned.removeFirst() }
+        var rgb: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&rgb)
+        let r = Double((rgb & 0xFF0000) >> 16) / 255.0
+        let g = Double((rgb & 0x00FF00) >> 8) / 255.0
+        let b = Double(rgb & 0x0000FF) / 255.0
+        self.init(red: r, green: g, blue: b)
+    }
 }

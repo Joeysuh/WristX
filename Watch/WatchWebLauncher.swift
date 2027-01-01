@@ -10,13 +10,15 @@ final class WatchWebLauncher: ObservableObject {
 
     private var currentSession: ASWebAuthenticationSession?
 
-    func open(url: URL, ephemeral: Bool) {
+    func open(url: URL, ephemeral: Bool, hapticsEnabled: Bool = true) {
         currentSession?.cancel()
         currentSession = nil
         lastError = nil
         isOpening = true
 
-        WKInterfaceDevice.current().play(.click)
+        if hapticsEnabled {
+            WKInterfaceDevice.current().play(.click)
+        }
 
         let completion: ASWebAuthenticationSession.CompletionHandler = { [weak self] _, error in
             Task { @MainActor [weak self] in
