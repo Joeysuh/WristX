@@ -2,14 +2,14 @@ import SwiftUI
 
 @main
 struct WatchMainApp: App {
-    @StateObject private var store = BookmarkStore()
-    @StateObject private var launcher = WatchWebLauncher()
+    @StateObject private var store = AppStore()
+    @StateObject private var webLauncher = WatchWebLauncher()
 
     var body: some Scene {
         WindowGroup {
-            WatchContentView()
+            WatchRootView()
                 .environmentObject(store)
-                .environmentObject(launcher)
+                .environmentObject(webLauncher)
                 .onAppear {
                     store.activateConnectivityIfNeeded()
                 }

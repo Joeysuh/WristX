@@ -55,15 +55,7 @@ final class WatchWebLauncher: ObservableObject {
         if !session.start() {
             isOpening = false
             currentSession = nil
-            lastError = "Could not start Watch web session."
+            lastError = "Could not start live web session."
         }
-    }
-
-    func open(bookmark: FeedBookmark, ephemeral: Bool) {
-        guard let url = bookmark.url else {
-            lastError = "Invalid URL: \(bookmark.urlString)"
-            return
-        }
-        open(url: url, ephemeral: ephemeral)
     }
 }
