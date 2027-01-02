@@ -1,6 +1,9 @@
 import Combine
 import Foundation
 import WatchConnectivity
+#if os(iOS)
+import WebKit
+#endif
 
 @MainActor
 final class AppStore: NSObject, ObservableObject {
@@ -155,14 +158,12 @@ final class AppStore: NSObject, ObservableObject {
         showToast("Switched to \(target.label) (\(target.modeLabel))", isError: false)
     }
 
-    func addAccount(label: String, handle: String, colorHex: String, apiToken: String = "", customFeedURL: String = "", ephemeralWebSession: Bool = true) {
+    func addAccount(label: String, handle: String = "", colorHex: String, apiToken: String = "", customFeedURL: String = "", ephemeralWebSession: Bool = false) {
         let cleanLabel = label.trimmed
         guard !cleanLabel.isEmpty else { return }
-        let prefix = AppBrand.platformName == "X" ? "@" : "u/"
-        let defaultHandle = "\(prefix)\(cleanLabel.lowercased().replacingOccurrences(of: " ", with: ""))"
         let profile = AccountProfile(
             label: cleanLabel,
-            handle: handle.trimmed.isEmpty ? defaultHandle : handle.trimmed,
+            handle: handle.trimmed,
             colorHex: colorHex,
             apiToken: apiToken.trimmed,
             customFeedURL: customFeedURL.trimmed,
@@ -175,7 +176,7 @@ final class AppStore: NSObject, ObservableObject {
     func updateActiveAccount(label: String, handle: String, colorHex: String, ephemeralWebSession: Bool) {
         guard let idx = accounts.firstIndex(where: { $0.id == activeAccountID }) else { return }
         if !label.trimmed.isEmpty { accounts[idx].label = label.trimmed }
-        if !handle.trimmed.isEmpty { accounts[idx].handle = handle.trimmed }
+        accounts[idx].handle = handle.trimmed
         accounts[idx].colorHex = colorHex
         accounts[idx].ephemeralWebSession = ephemeralWebSession
         persistAndSync(immediate: true)
@@ -190,9 +191,47 @@ final class AppStore: NSObject, ObservableObject {
             defaults.removeObject(forKey: Self.accountKey(bucket, id))
         }
         if let url = Self.cacheURL(for: id) { try? FileManager.default.removeItem(at: url) }
+        #if os(iOS)
+        Task { await Self.purgeWebDataStore(for: id, deleteContainer: true) }
+        #endif
         if wasActive, let first = accounts.first { switchAccount(to: first.id) }
         else { persistAndSync(immediate: true) }
     }
+
+    #if os(iOS)
+    static func existingWebDataStoreIDs() async -> Set<UUID> {
+        await withCheckedContinuation { continuation in
+            WKWebsiteDataStore.fetchAllDataStoreIdentifiers { identifiers in
+                continuation.resume(returning: Set(identifiers))
+            }
+        }
+    }
+
+    static func purgeWebDataStore(for id: UUID, deleteContainer: Bool) async {
+        let existing = await existingWebDataStoreIDs()
+        if existing.contains(id) {
+            let dataStore = WKWebsiteDataStore(forIdentifier: id)
+            await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+        }
+        guard deleteContainer else { return }
+        // Yield briefly so SwiftUI can dismantle any WKWebView holding this store before deleting its directory.
+        for attempt in 0..<3 {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
+            do {
+                try await WKWebsiteDataStore.remove(forIdentifier: id)
+                return
+            } catch {
+                continue
+            }
+        }
+    }
+
+    func clearWebSession(for accountID: UUID) async {
+        let store = WKWebsiteDataStore(forIdentifier: accountID)
+        await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+        showToast("Signed out & cleared session cookies", isError: false)
+    }
+    #endif
 
     func searchHistoryCount(for accountID: UUID) -> Int {
         accountID == activeAccountID ? localSearches.count : Self.loadLocalSearches(accountID: accountID).count
@@ -323,6 +362,56 @@ final class AppStore: NSObject, ObservableObject {
         scheduleSyncToCounterpart(immediate: false)
     }
 
+    private func makeWebPagePost(title: String, urlString: String, isBookmarked: Bool) -> SocialPost? {
+        let cleanURL = urlString.trimmed
+        guard !cleanURL.isEmpty,
+              let url = URL(string: cleanURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        let cleanTitle = title.trimmed.isEmpty ? (url.host ?? AppBrand.platformName) : title.trimmed
+        return SocialPost(
+            id: "web-\(cleanURL.lowercased())",
+            author: activeAccount.label,
+            handle: activeAccount.displaySubtitle,
+            avatarInitials: activeAccount.badgeInitial,
+            avatarColorHex: activeAccount.colorHex,
+            community: url.host,
+            relativeTime: "now",
+            title: cleanTitle,
+            body: cleanURL,
+            externalLinkURLString: cleanURL,
+            externalLinkDomain: UniversalFeedParser.cleanDomain(from: url),
+            webURLString: cleanURL,
+            isBookmarked: isBookmarked
+        )
+    }
+
+    func queueWebPage(title: String, urlString: String) {
+        guard let item = makeWebPagePost(title: title, urlString: urlString, isBookmarked: false) else { return }
+        if queuedPosts.contains(where: { $0.id == item.id || $0.webURLString.caseInsensitiveCompare(item.webURLString) == .orderedSame }) {
+            showToast("Already in Watch Queue", isError: false)
+            return
+        }
+        queuedPosts.insert(item, at: 0)
+        if queuedPosts.count > Self.maxQueue { queuedPosts = Array(queuedPosts.prefix(Self.maxQueue)) }
+        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", activeAccountID))
+        scheduleSyncToCounterpart(immediate: true)
+        showToast("Sent to Apple Watch Queue", isError: false)
+    }
+
+    func saveWebPage(title: String, urlString: String) {
+        guard let item = makeWebPagePost(title: title, urlString: urlString, isBookmarked: true) else { return }
+        if savedPosts.contains(where: { $0.id == item.id || $0.webURLString.caseInsensitiveCompare(item.webURLString) == .orderedSame }) {
+            showToast("Already saved", isError: false)
+            return
+        }
+        savedPosts.insert(item, at: 0)
+        if savedPosts.count > Self.maxSaved { savedPosts = Array(savedPosts.prefix(Self.maxSaved)) }
+        Self.saveJSON(Array(savedPosts.prefix(Self.maxSaved)), key: Self.accountKey("saved", activeAccountID))
+        scheduleSyncToCounterpart(immediate: false)
+        showToast("Saved to Library", isError: false)
+    }
+
     func removeQueuedPost(at offsets: IndexSet) {
         Self.remove(offsets, from: &queuedPosts)
         Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", activeAccountID))
@@ -333,6 +422,12 @@ final class AppStore: NSObject, ObservableObject {
 
     func refreshFeed(channel: FeedChannel? = nil) async {
         if let channel { activeChannel = channel }
+        guard settings.hasLiveNativeSource else {
+            posts = []
+            nextCursor = nil
+            hasMorePages = false
+            return
+        }
         isLoading = true
         nextCursor = nil
         hasMorePages = false
@@ -346,10 +441,7 @@ final class AppStore: NSObject, ObservableObject {
             hasMorePages = page.nextCursor != nil
             scheduleDiskCacheSave(posts)
             prefetchMedia(around: 0)
-            showToast(
-                settings.hasLiveNativeSource ? "Updated \(posts.count) posts" : "Preview - Tap Live Web in Menu for free live \(AppBrand.platformName)",
-                isError: false
-            )
+            showToast("Updated \(posts.count) posts", isError: false)
         } catch {
             showToast(error.localizedDescription, isError: true)
         }
@@ -511,6 +603,7 @@ final class AppStore: NSObject, ObservableObject {
             copy.isBookmarked = true
             savedPosts.removeAll { $0.id == copy.id }
             savedPosts.insert(copy, at: 0)
+            if savedPosts.count > Self.maxSaved { savedPosts = Array(savedPosts.prefix(Self.maxSaved)) }
             showToast("Saved to \(activeAccount.label)", isError: false)
         } else {
             savedPosts.removeAll { $0.id == postID }
@@ -549,7 +642,8 @@ final class AppStore: NSObject, ObservableObject {
         let replyTarget = replyToAuthor?.trimmed ?? ""
         let isNested = !replyTarget.isEmpty
         let finalText = (isNested && !trimmed.lowercased().hasPrefix(replyTarget.lowercased())) ? "\(replyTarget) \(trimmed)" : trimmed
-        let comment = SocialComment(author: activeAccount.handle, handle: activeAccount.handle, text: finalText, depth: isNested ? 1 : 0)
+        let commentAuthor = activeAccount.handle.trimmed.isEmpty ? activeAccount.label : activeAccount.handle.trimmed
+        let comment = SocialComment(author: commentAuthor, handle: commentAuthor, text: finalText, depth: isNested ? 1 : 0)
 
         mutatePost(id: postID) { p in
             if isNested, let parentIdx = p.comments.firstIndex(where: {
@@ -696,7 +790,7 @@ final class AppStore: NSObject, ObservableObject {
         nextCursor = nil
         hasMorePages = false
         lastTestResult = nil
-        posts = AppBrand.previewPosts
+        posts = []
         isSwitchingAccount = false
 
         Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", activeAccountID))
@@ -757,7 +851,7 @@ final class AppStore: NSObject, ObservableObject {
                 let order = Self.loadReadPostOrder(accountID: activeAccountID)
                 readPostOrder = order
                 readPostIDs = Set(order)
-                if !fromBackup { posts = Self.loadDiskCache(for: activeAccountID) ?? AppBrand.previewPosts }
+                if !fromBackup { posts = Self.loadDiskCache(for: activeAccountID) ?? [] }
             }
         }
 
@@ -819,7 +913,7 @@ final class AppStore: NSObject, ObservableObject {
         AccountSnapshot(
             saved: loadJSON([SocialPost].self, key: accountKey("saved", id)) ?? [],
             queued: loadJSON([SocialPost].self, key: accountKey("queue", id)) ?? [],
-            posts: loadDiskCache(for: id) ?? AppBrand.previewPosts,
+            posts: loadDiskCache(for: id) ?? [],
             readOrder: loadReadPostOrder(accountID: id),
             searches: loadLocalSearches(accountID: id)
         )

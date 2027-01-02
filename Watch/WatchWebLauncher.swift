@@ -9,8 +9,11 @@ final class WatchWebLauncher: ObservableObject {
     @Published var lastError: String?
 
     private var currentSession: ASWebAuthenticationSession?
+    private var pendingOpenTask: Task<Void, Never>?
 
     func open(url: URL, ephemeral: Bool, hapticsEnabled: Bool = true) {
+        pendingOpenTask?.cancel()
+        pendingOpenTask = nil
         currentSession?.cancel()
         currentSession = nil
         lastError = nil
@@ -23,12 +26,8 @@ final class WatchWebLauncher: ObservableObject {
                 self.isOpening = false
                 self.currentSession = nil
                 if let authError = error as? ASWebAuthenticationSessionError,
-                   authError.code == .canceledLogin {
-                    return
-                }
-                if let error {
-                    self.lastError = error.localizedDescription
-                }
+                   authError.code == .canceledLogin { return }
+                if let error { self.lastError = error.localizedDescription }
             }
         }
 
@@ -58,9 +57,13 @@ final class WatchWebLauncher: ObservableObject {
     }
 
     func openAfterDismiss(url: URL, ephemeral: Bool, hapticsEnabled: Bool) {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 180_000_000)
+        pendingOpenTask?.cancel()
+        pendingOpenTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
             self?.open(url: url, ephemeral: ephemeral, hapticsEnabled: hapticsEnabled)
         }
     }
+
+    func clearError() { lastError = nil }
 }

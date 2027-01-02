@@ -3,200 +3,584 @@ import UIKit
 
 struct CompanionFeedPreviewView: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject var webController: LiveWebController
     @ObservedObject private var speech = SpeechManager.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
+    @Binding var showNativeCards: Bool
+    let sessionResetNonce: Int
     var onOpenStudio: () -> Void = {}
     var onOpenAccounts: () -> Void = {}
+    var onSwitchAccount: (UUID) -> Void = { _ in }
 
     private var theme: AccentTheme { AccentTheme(preset: store.settings.accentPreset, scheme: colorScheme) }
+    private var isShowingCards: Bool { store.settings.hasLiveNativeSource && showNativeCards }
+
+    private var activeURL: URL? { webController.currentURL ?? store.activeChannel.webURL }
+    private var activeURLString: String { activeURL?.absoluteString ?? AppBrand.primaryWebURLString }
+    private var canCaptureCurrentPage: Bool {
+        guard let scheme = activeURL?.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
+    private var activePageTitle: String {
+        let trimmed = webController.pageTitle.trimmed
+        return trimmed.isEmpty ? store.activeChannel.title : trimmed
+    }
+
+    private var isCurrentPageQueued: Bool {
+        store.queuedPosts.contains { $0.webURLString.caseInsensitiveCompare(activeURLString) == .orderedSame }
+    }
+
+    private var isCurrentPageSaved: Bool {
+        store.savedPosts.contains { $0.webURLString.caseInsensitiveCompare(activeURLString) == .orderedSame }
+    }
+
+    private var isOnLoginPage: Bool {
+        let path = (webController.currentURL?.path ?? "").lowercased()
+        return path.contains("/login") || path.contains("/i/flow/login") || path.contains("/signin")
+    }
+
+    private var initialWebURL: URL {
+        store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) ?? URL(string: "about:blank")!
+    }
+
+    private var liveSessionID: String {
+        LiveWebController.sessionKey(accountID: store.activeAccountID, isEphemeral: store.shouldUseEphemeralWebSession, nonce: sessionResetNonce)
+    }
+
+    private var popupBinding: Binding<PopupWebSession?> {
+        Binding(
+            get: { webController.activePopup },
+            set: { if $0 == nil { webController.dismissPopup() } }
+        )
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                LazyVStack(spacing: 14) {
-                    channelStrip.padding(.top, 2)
-                    if !store.settings.hasLiveNativeSource { compactSourcePill.padding(.horizontal, 16) }
-                    if speech.speakingPostID != nil { nowSpeakingPill.padding(.horizontal, 16) }
-
-                    if store.isLoading && store.visiblePosts.isEmpty {
-                        VStack(spacing: 10) {
-                            ProgressView()
-                            Text("Loading \(store.activeChannel.title)...").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity).padding(.vertical, 64)
-                    } else if store.visiblePosts.isEmpty {
-                        emptyFeedCard.padding(.horizontal, 16).padding(.top, 12)
-                    } else {
-                        ForEach(Array(store.visiblePosts.enumerated()), id: \.element.id) { index, post in
-                            CompanionPostCard(post: post, theme: theme)
-                                .padding(.horizontal, 16)
-                                .onAppear { store.prefetchMedia(around: index) }
-                        }
-                        if store.hasMorePages { loadMoreButton.padding(.horizontal, 16).padding(.top, 2) }
-                        Label("\(store.visiblePosts.count) posts · \(store.queuedPosts.count) queued · \(store.postsReadToday) read today", systemImage: "applewatch")
-                            .font(.caption2).foregroundStyle(.secondary).padding(.top, 2).padding(.bottom, 20)
-                    }
+            VStack(spacing: 0) {
+                progressLine
+                channelStrip.background(Color(.systemBackground))
+                if !isShowingCards && !webController.isSignedIn && !isOnLoginPage {
+                    signInBanner
                 }
+                Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+                if isShowingCards { nativeCardsContent } else { liveWebContent }
             }
-            .background(Color(.systemGroupedBackground))
-            .refreshable { await store.refreshFeed() }
-            .navigationTitle(AppBrand.appName)
+            .background(Color(.systemBackground))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    HStack(spacing: 7) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(AppBrand.platformName == "X" ? Color.black : AppBrand.accentColor)
-                                .frame(width: 24, height: 24)
-                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
-                            BrandMarkView(size: 13)
-                        }
-                        if store.unreadCount > 0 { TagPill(text: "\(store.unreadCount) unread", tint: .secondary) }
-                    }
+                ToolbarItem(placement: .topBarLeading) { leadingToolbarControls }
+                if store.settings.hasLiveNativeSource {
+                    ToolbarItem(placement: .principal) { modeToggle }
                 }
-                ToolbarItem(placement: .topBarTrailing) { activeAccountMenu }
+                ToolbarItem(placement: .topBarTrailing) { trailingToolbarControls }
+            }
+            .sheet(item: popupBinding) { session in
+                PopupWebSheetView(session: session, theme: theme) {
+                    webController.dismissPopup(session.webView)
+                }
+            }
+            .onAppear { webController.checkAuthCookies() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { webController.checkAuthCookies() }
+            }
+            .onChange(of: showNativeCards) { _, showing in
+                if showing && store.settings.hasLiveNativeSource && store.posts.isEmpty && !store.isLoading {
+                    Task { await store.refreshFeed() }
+                }
+            }
+            .onChange(of: store.settings.hasLiveNativeSource) { _, hasSource in
+                if !hasSource && showNativeCards { showNativeCards = false }
             }
         }
     }
 
+    private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+        Haptics.fire(style, enabled: store.settings.hapticsEnabled)
+    }
+
+    // MARK: - Navigation Bar (Sized for 375pt iPhone Width Without Overflow)
+
+    private var leadingToolbarControls: some View {
+        HStack(spacing: 4) {
+            Button {
+                haptic()
+                if let home = store.channels.first {
+                    openChannel(home)
+                } else if let homeURL = URL(string: AppBrand.primaryWebURLString) {
+                    webController.load(homeURL)
+                }
+            } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(AppBrand.platformName == "X" ? Color.black : AppBrand.accentColor)
+                        .frame(width: 24, height: 24)
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                    BrandMarkView(size: 13)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(AppBrand.appName) Home")
+
+            if !isShowingCards && webController.canGoBack {
+                toolbarIcon("chevron.left", width: 22, label: "Back") { webController.goBack() }
+            }
+            if !isShowingCards {
+                toolbarIcon("arrow.clockwise", width: 22, label: "Reload Page") { webController.reload() }
+            }
+        }
+    }
+
+    private var modeToggle: some View {
+        HStack(spacing: 2) {
+            modeChip("Live", active: !showNativeCards) {
+                haptic()
+                withAnimation(.easeInOut(duration: 0.18)) { showNativeCards = false }
+            }
+            modeChip("Cards", active: showNativeCards) {
+                haptic()
+                withAnimation(.easeInOut(duration: 0.18)) { showNativeCards = true }
+            }
+        }
+        .padding(2)
+        .background(Capsule().fill(Color(.tertiarySystemFill)))
+        .fixedSize()
+    }
+
+    private func modeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(active ? theme.pillFill : Color.clear))
+                .foregroundStyle(active ? theme.pillForeground : Color.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var trailingToolbarControls: some View {
+        HStack(spacing: 5) {
+            if !isShowingCards {
+                toolbarIcon(
+                    isCurrentPageQueued ? "clock.badge.checkmark.fill" : "applewatch.and.arrow.forward",
+                    width: 24,
+                    tint: isCurrentPageQueued ? theme.tint : Color.primary,
+                    label: isCurrentPageQueued ? "In Apple Watch Queue" : "Send to Apple Watch",
+                    style: .medium
+                ) {
+                    store.queueWebPage(title: activePageTitle, urlString: activeURLString)
+                }
+                .disabled(!canCaptureCurrentPage)
+
+                toolbarIcon(
+                    isCurrentPageSaved ? "bookmark.fill" : "bookmark",
+                    width: 22,
+                    tint: isCurrentPageSaved ? theme.tint : Color.primary,
+                    label: isCurrentPageSaved ? "Bookmarked" : "Bookmark Page"
+                ) {
+                    store.saveWebPage(title: activePageTitle, urlString: activeURLString)
+                }
+                .disabled(!canCaptureCurrentPage)
+            }
+            activeAccountMenu
+        }
+    }
+
+    private func toolbarIcon(
+        _ systemImage: String,
+        width: CGFloat,
+        tint: Color = .primary,
+        label: String,
+        style: UIImpactFeedbackGenerator.FeedbackStyle = .light,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            haptic(style)
+            action()
+        } label: {
+            Image(systemName: systemImage)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+                .frame(width: width, height: 28)
+        }
+        .accessibilityLabel(label)
+    }
+
     private var activeAccountMenu: some View {
         Menu {
-            Section("Switch Account") {
+            Section("Accounts") {
                 ForEach(store.accounts) { account in
                     Button {
-                        Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                        store.switchAccount(to: account.id)
+                        haptic()
+                        onSwitchAccount(account.id)
                     } label: {
-                        if account.id == store.activeAccountID { Label("\(account.label) (\(account.modeLabel))", systemImage: "checkmark") }
-                        else { Text("\(account.label) (\(account.modeLabel))") }
+                        if account.id == store.activeAccountID {
+                            Label("\(account.label) (\(account.modeLabel))", systemImage: "checkmark")
+                        } else {
+                            Text("\(account.label) (\(account.modeLabel))")
+                        }
                     }
                 }
             }
             Divider()
-            Button(action: onOpenAccounts) { Label("Manage Accounts", systemImage: "person.2.circle") }
-            if AppBrand.platformName == "Reddit" {
+            Button {
+                haptic()
+                openLoginPage()
+            } label: {
+                Label("Sign In to \(AppBrand.platformName)", systemImage: "person.crop.circle.badge.checkmark")
+            }
+            Button(action: onOpenAccounts) {
+                Label("Manage Accounts", systemImage: "person.2.circle")
+            }
+            if isShowingCards && AppBrand.platformName == "Reddit" {
                 Menu {
                     ForEach(FeedSortOrder.allCases) { order in
                         Button {
                             store.settings.sortOrder = order
                             Task { await store.refreshFeed() }
                         } label: {
-                            if store.settings.sortOrder == order { Label(order.label, systemImage: "checkmark") } else { Text(order.label) }
+                            if store.settings.sortOrder == order {
+                                Label(order.label, systemImage: "checkmark")
+                            } else {
+                                Text(order.label)
+                            }
                         }
                     }
-                } label: { Label("Sort: \(store.settings.sortOrder.label)", systemImage: "arrow.up.arrow.down") }
+                } label: {
+                    Label("Sort: \(store.settings.sortOrder.label)", systemImage: "arrow.up.arrow.down")
+                }
             }
         } label: {
-            HStack(spacing: 6) {
-                AvatarBadge(initials: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 20)
-                Text(store.activeAccount.label).font(.caption.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+            HStack(spacing: 3) {
+                AvatarBadge(initials: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 22)
+                    .overlay(alignment: .bottomTrailing) {
+                        if webController.isSignedIn {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 8, height: 8)
+                                .overlay(Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.5))
+                                .offset(x: 1, y: 1)
+                        }
+                    }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(Color.secondary)
             }
-            .padding(.leading, 4).padding(.trailing, 8).padding(.vertical, 4)
+            .padding(.leading, 2)
+            .padding(.trailing, 4)
+            .padding(.vertical, 2)
             .background(Capsule().fill(Color(.secondarySystemGroupedBackground)))
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.7))
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
         }
-        .accessibilityLabel("Active account \(store.activeAccount.label)")
+        .accessibilityLabel(webController.isSignedIn ? "\(store.activeAccount.label), signed in" : "Account menu, \(store.activeAccount.label)")
+    }
+
+    // MARK: - Progress Line, Pinned Strip & Sign-In Prompt
+
+    private var progressLine: some View {
+        GeometryReader { proxy in
+            let clamped = min(max(webController.estimatedProgress, 0.05), 1.0)
+            Rectangle()
+                .fill(theme.tint)
+                .frame(width: proxy.size.width * clamped, height: 2)
+                .animation(.easeOut(duration: 0.18), value: clamped)
+        }
+        .frame(height: 2)
+        .opacity(webController.isLoading && !isShowingCards ? 1 : 0)
+        .animation(.easeInOut(duration: 0.2), value: webController.isLoading)
     }
 
     private var channelStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 ForEach(store.channels) { channel in
-                    let selected = channel.id == store.activeChannel.id
+                    let selected = isChannelSelected(channel)
                     Button {
-                        Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                        Task { await store.refreshFeed(channel: channel) }
+                        haptic()
+                        openChannel(channel)
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: channel.symbolName).font(.caption.weight(.semibold))
-                            Text(channel.title).font(.subheadline.weight(.semibold))
+                            Image(systemName: channel.symbolName).font(.caption2.weight(.semibold))
+                            Text(channel.title).font(.caption.weight(.semibold))
                         }
-                        .padding(.horizontal, 13).padding(.vertical, 7.5)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
                         .background(Capsule().fill(selected ? theme.pillFill : Color(.secondarySystemGroupedBackground)))
-                        .overlay(Capsule().strokeBorder(selected ? theme.pillBorder : Color.primary.opacity(0.07), lineWidth: 0.75))
+                        .overlay(Capsule().strokeBorder(selected ? theme.pillBorder : Color.primary.opacity(0.07), lineWidth: 0.7))
                         .foregroundStyle(selected ? theme.pillForeground : Color.primary)
                     }
                     .buttonStyle(.plain)
                 }
-                if store.isLoading { ProgressView().controlSize(.small).padding(.horizontal, 6) }
+
+                Button {
+                    haptic()
+                    onOpenStudio()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color(.secondarySystemGroupedBackground)))
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Manage Pinned Feeds")
+
+                if isShowingCards && store.isLoading {
+                    ProgressView().controlSize(.small).padding(.horizontal, 4)
+                }
             }
-            .padding(.horizontal, 16).padding(.vertical, 4)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
         }
     }
 
-    private var compactSourcePill: some View {
+    private var signInBanner: some View {
         HStack(spacing: 8) {
-            Circle().fill(theme.tint).frame(width: 6, height: 6)
-            Text("Preview · \(store.activeAccount.label)").font(.caption.weight(.semibold)).lineLimit(1)
+            Image(systemName: "person.crop.circle.badge.plus")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.tint)
+            Text("Sign in to your real \(AppBrand.platformName) account")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.secondary)
+                .lineLimit(1)
             Spacer(minLength: 4)
-            if let webURL = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
-                Link(destination: webURL) { TagPill(text: "Live Web", systemImage: "safari", tint: theme.tint) }
-            }
             Button {
-                Haptics.fire(.light, enabled: store.settings.hapticsEnabled); onOpenStudio()
-            } label: { TagPill.neutral("RSS / URL", icon: "plus") }
+                haptic()
+                openLoginPage()
+            } label: {
+                TagPill.accent("Sign In", theme: theme)
+            }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .cardSurface(cornerRadius: 12, borderColor: Color.primary.opacity(0.07))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemGroupedBackground).opacity(0.75))
+    }
+
+    // MARK: - Live Web Content
+
+    private var liveWebContent: some View {
+        ZStack {
+            LiveSocialWebView(
+                controller: webController,
+                accountID: store.activeAccountID,
+                isEphemeral: store.shouldUseEphemeralWebSession,
+                sessionResetNonce: sessionResetNonce,
+                initialURL: initialWebURL
+            )
+            .id(liveSessionID)
+
+            if let errorMessage = webController.lastError {
+                VStack(spacing: 12) {
+                    Image(systemName: "wifi.slash").font(.title2.weight(.semibold)).foregroundStyle(Color.secondary)
+                    Text("Unable to load \(AppBrand.platformName)").font(.headline)
+                    Text(errorMessage).font(.caption).foregroundStyle(Color.secondary).multilineTextAlignment(.center).padding(.horizontal, 24)
+                    HStack(spacing: 10) {
+                        Button("Home") {
+                            if let homeURL = URL(string: AppBrand.primaryWebURLString) { webController.load(homeURL) }
+                        }
+                        .buttonStyle(.bordered)
+                        Button("Retry") { webController.reload() }
+                            .buttonStyle(.borderedProminent)
+                            .foregroundStyle(theme.prominentForeground)
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemBackground))
+            }
+        }
+    }
+
+    // MARK: - Optional Native Cards Mode (Custom RSS / API Feed)
+
+    private var nativeCardsContent: some View {
+        ScrollView {
+            LazyVStack(spacing: 14) {
+                if speech.speakingPostID != nil {
+                    nowSpeakingPill.padding(.horizontal, 16).padding(.top, 10)
+                }
+
+                if store.isLoading && store.visiblePosts.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading \(store.activeChannel.title)...").font(.subheadline).foregroundStyle(Color.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 64)
+                } else if store.visiblePosts.isEmpty {
+                    emptyFeedCard.padding(.horizontal, 16).padding(.top, 16)
+                } else {
+                    ForEach(Array(store.visiblePosts.enumerated()), id: \.element.id) { index, post in
+                        CompanionPostCard(post: post, theme: theme)
+                            .padding(.horizontal, 16)
+                            .padding(.top, index == 0 ? 12 : 0)
+                            .onAppear { store.prefetchMedia(around: index) }
+                    }
+                    if store.hasMorePages {
+                        loadMoreButton.padding(.horizontal, 16).padding(.top, 2)
+                    }
+                    Label("\(store.visiblePosts.count) posts · \(store.queuedPosts.count) queued · \(store.postsReadToday) read today", systemImage: "applewatch")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .padding(.top, 2)
+                        .padding(.bottom, 20)
+                }
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+        .refreshable { await store.refreshFeed() }
     }
 
     private var nowSpeakingPill: some View {
         HStack(spacing: 10) {
-            Image(systemName: "waveform").font(.subheadline.weight(.semibold))
-                .foregroundStyle(theme.tint).symbolEffect(.variableColor.iterative, isActive: true)
+            Image(systemName: "waveform")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(theme.tint)
+                .symbolEffect(.variableColor.iterative, isActive: true)
             Text("Reading aloud").font(.caption.weight(.semibold))
             Spacer()
             Button {
-                Haptics.fire(.light, enabled: store.settings.hapticsEnabled); speech.stop()
-            } label: { TagPill.neutral("Stop", icon: "stop.fill") }
+                haptic()
+                speech.stop()
+            } label: {
+                TagPill.neutral("Stop", icon: "stop.fill")
+            }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .cardSurface(cornerRadius: 12, borderColor: theme.tint.opacity(0.28))
     }
 
     private var emptyFeedCard: some View {
         ContentUnavailableView {
-            Label("No Posts Visible", systemImage: "tray")
+            Label("No Posts Loaded", systemImage: "tray")
         } description: {
             if store.settings.hideReadPosts && !store.posts.isEmpty {
                 Text("All loaded posts are marked read. Turn off Hide Read Posts or pull to refresh.")
             } else if store.settings.mediaOnly && !store.posts.isEmpty {
                 Text("No loaded posts contain photos or videos while Media Only is on.")
             } else {
-                Text("Pull down to refresh \(store.activeChannel.title) or switch channels above.")
+                Text("Pull down to refresh your connected feed or switch back to Live \(AppBrand.platformName).")
             }
         } actions: {
             HStack(spacing: 10) {
-                if store.settings.hideReadPosts { Button("Show Read") { store.settings.hideReadPosts = false }.buttonStyle(.bordered) }
+                Button("Open Live") { showNativeCards = false }.buttonStyle(.bordered)
                 Button("Refresh") { Task { await store.refreshFeed() } }
-                    .buttonStyle(.borderedProminent).foregroundStyle(theme.prominentForeground)
+                    .buttonStyle(.borderedProminent)
+                    .foregroundStyle(theme.prominentForeground)
             }
         }
-        .padding(.vertical, 24).frame(maxWidth: .infinity).cardSurface(cornerRadius: 18)
+        .padding(.vertical, 24)
+        .frame(maxWidth: .infinity)
+        .cardSurface(cornerRadius: 18)
     }
 
     private var loadMoreButton: some View {
         Button {
-            Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+            haptic()
             Task { await store.loadMoreIfNeeded() }
         } label: {
             HStack(spacing: 8) {
-                if store.isLoadingMore { ProgressView().controlSize(.small); Text("Loading more...") }
-                else { Image(systemName: "arrow.down.circle"); Text("Load More Posts") }
+                if store.isLoadingMore {
+                    ProgressView().controlSize(.small)
+                    Text("Loading more...")
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                    Text("Load More Posts")
+                }
             }
-            .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 12)
-            .foregroundStyle(theme.tint).cardSurface(cornerRadius: 14, borderColor: Color.primary.opacity(0.08))
+            .font(.subheadline.weight(.semibold))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .foregroundStyle(theme.tint)
+            .cardSurface(cornerRadius: 14, borderColor: Color.primary.opacity(0.08))
         }
-        .buttonStyle(.plain).disabled(store.isLoadingMore)
+        .buttonStyle(.plain)
+        .disabled(store.isLoadingMore)
+    }
+
+    // MARK: - Actions & Matching Helpers
+
+    private func openChannel(_ channel: FeedChannel) {
+        store.activeChannel = channel
+        if isShowingCards {
+            Task { await store.refreshFeed(channel: channel) }
+        } else if let url = channel.webURL {
+            webController.load(url)
+        }
+    }
+
+    private func openLoginPage() {
+        showNativeCards = false
+        if let loginURL = URL(string: AppBrand.loginWebURLString) {
+            webController.load(loginURL)
+        }
+    }
+
+    private func isChannelSelected(_ channel: FeedChannel) -> Bool {
+        if isShowingCards { return channel.id == store.activeChannel.id }
+        guard let current = webController.currentURL, let target = channel.webURL else {
+            return channel.id == store.activeChannel.id
+        }
+        return normalizedEndpoint(current) == normalizedEndpoint(target)
+    }
+
+    private func normalizedEndpoint(_ url: URL) -> String {
+        var host = (url.host ?? "").lowercased()
+        for prefix in ["www.", "m.", "mobile."] where host.hasPrefix(prefix) {
+            host = String(host.dropFirst(prefix.count))
+            break
+        }
+        let path = url.path.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let query = url.query?.lowercased() ?? ""
+        return query.isEmpty ? "\(host)/\(path)" : "\(host)/\(path)?\(query)"
     }
 }
 
-// MARK: - Flagship Social Reader Post Card
+// MARK: - Isolated OAuth Popup Sheet
+
+private struct PopupWebSheetView: View {
+    @ObservedObject var session: PopupWebSession
+    let theme: AccentTheme
+    let onClose: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            PopupSocialWebView(session: session)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        if session.canGoBack {
+                            Button { session.goBack() } label: {
+                                Image(systemName: "chevron.left").font(.subheadline.weight(.semibold))
+                            }
+                            .accessibilityLabel("Back")
+                        }
+                    }
+                    ToolbarItem(placement: .principal) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "lock.fill").font(.caption2).foregroundStyle(Color.secondary)
+                            Text(session.hostLabel).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            if session.isLoading { ProgressView().controlSize(.mini) }
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done", action: onClose).foregroundStyle(theme.tint)
+                    }
+                }
+        }
+        .interactiveDismissDisabled(false)
+    }
+}
+
+// MARK: - Native Reader Post Card (Optional RSS / API Feed Mode)
 
 private struct CompanionPostCard: View {
     @EnvironmentObject private var store: AppStore
@@ -213,8 +597,7 @@ private struct CompanionPostCard: View {
     private var isSpeaking: Bool { speech.isSpeaking(postID: post.id) }
     private var shouldConceal: Bool { post.isSensitive && store.settings.blurSensitiveMedia && !revealedSensitive }
     private var hasMetaBadges: Bool {
-        !(post.flairText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            || post.isSpoiler || post.isNSFW || post.isRepostItem
+        !(post.flairText?.trimmed.isEmpty ?? true) || post.isSpoiler || post.isNSFW || post.isRepostItem
     }
 
     var body: some View {
@@ -224,28 +607,39 @@ private struct CompanionPostCard: View {
                 if hasMetaBadges { metaBadges }
                 textContent
             }
-            .padding(.horizontal, 16).padding(.top, 15).padding(.bottom, 12)
+            .padding(.horizontal, 16)
+            .padding(.top, 15)
+            .padding(.bottom, 12)
 
-            if !post.allImageURLs.isEmpty { mediaGallery }
-            else if post.videoURL != nil, let url = post.webURL {
-                videoBanner(url: url).padding(.horizontal, 16).padding(.bottom, 10)
+            if !post.allImageURLs.isEmpty {
+                mediaGallery
+            } else if post.videoURL != nil, let url = post.webURL {
+                linkRow(url: url, icon: "play.circle.fill", iconFont: .title3, title: "Video Attachment", subtitle: post.videoDurationLabel ?? "Open link", markRead: false)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
             }
 
             if let extURL = post.externalLinkURL {
-                externalLinkChip(url: extURL)
+                linkRow(url: extURL, icon: "link", iconFont: .caption.weight(.semibold), title: post.externalLinkDomain ?? extURL.host ?? extURL.absoluteString, subtitle: nil, markRead: true)
                     .padding(.horizontal, 16)
                     .padding(.top, post.allImageURLs.isEmpty ? 0 : 12)
                     .padding(.bottom, 10)
             }
 
-            Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 0.5)
+            Rectangle()
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 0.5)
                 .padding(.top, (!post.allImageURLs.isEmpty && post.externalLinkURL == nil) ? 0 : 2)
                 .padding(.horizontal, 16)
 
             actionBar.padding(.horizontal, 12).padding(.vertical, 8)
         }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .cardSurface(cornerRadius: 18, borderColor: isQueued ? theme.tint.opacity(0.32) : Color.primary.opacity(0.06), borderWidth: isQueued ? 1.0 : 0.75)
+        .cardSurface(
+            cornerRadius: 18,
+            borderColor: isQueued ? theme.tint.opacity(0.32) : Color.primary.opacity(0.06),
+            borderWidth: isQueued ? 1.0 : 0.75
+        )
         .opacity(isRead ? 0.76 : 1.0)
     }
 
@@ -256,17 +650,17 @@ private struct CompanionPostCard: View {
                 HStack(spacing: 4) {
                     Text(post.author).font(.subheadline.weight(.semibold)).lineLimit(1)
                     if post.isVerified { Image(systemName: "checkmark.seal.fill").font(.caption2).foregroundStyle(theme.tint) }
-                    if post.isPinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
+                    if post.isPinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(Color.secondary) }
                 }
                 HStack(spacing: 4) {
                     if let community = post.community, !community.isEmpty {
                         Text(community).fontWeight(.medium).foregroundStyle(theme.tint).lineLimit(1)
-                        Text("·").foregroundStyle(.secondary)
+                        Text("·").foregroundStyle(Color.secondary)
                     } else if !post.handle.isEmpty {
-                        Text(post.handle).foregroundStyle(.secondary).lineLimit(1)
-                        Text("·").foregroundStyle(.secondary)
+                        Text(post.handle).foregroundStyle(Color.secondary).lineLimit(1)
+                        Text("·").foregroundStyle(Color.secondary)
                     }
-                    Text(post.relativeTime).foregroundStyle(.secondary)
+                    Text(post.relativeTime).foregroundStyle(Color.secondary)
                 }
                 .font(.caption)
             }
@@ -280,7 +674,7 @@ private struct CompanionPostCard: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 if post.isRepostItem { TagPill(text: "Repost", systemImage: "arrow.2.squarepath", tint: .green) }
-                if let flair = post.flairText?.trimmingCharacters(in: .whitespacesAndNewlines), !flair.isEmpty { TagPill(text: flair, tint: theme.tint) }
+                if let flair = post.flairText?.trimmed, !flair.isEmpty { TagPill(text: flair, tint: theme.tint) }
                 if post.isSpoiler { TagPill(text: "Spoiler", systemImage: "eye.slash.fill", tint: .orange) }
                 if post.isNSFW { TagPill(text: "NSFW", systemImage: "exclamationmark.shield.fill", tint: .red) }
             }
@@ -296,29 +690,35 @@ private struct CompanionPostCard: View {
                 if !post.hasMedia && shouldConceal {
                     Button(action: revealSensitive) {
                         HStack(spacing: 9) {
-                            Image(systemName: "eye.slash.fill").font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
+                            Image(systemName: "eye.slash.fill").font(.subheadline.weight(.semibold)).foregroundStyle(Color.orange)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(post.isNSFW ? "Sensitive Text (NSFW)" : "Spoiler Hidden").font(.caption.weight(.semibold)).foregroundStyle(.primary)
-                                Text("Tap to reveal inline").font(.caption2).foregroundStyle(.secondary)
+                                Text(post.isNSFW ? "Sensitive Text (NSFW)" : "Spoiler Hidden").font(.caption.weight(.semibold)).foregroundStyle(Color.primary)
+                                Text("Tap to reveal inline").font(.caption2).foregroundStyle(Color.secondary)
                             }
                             Spacer()
                             TagPill.accent("Reveal", icon: "eye", theme: theme)
                         }
-                        .padding(11).background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(.tertiarySystemFill)))
+                        .padding(11)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(.tertiarySystemFill)))
                     }
                     .buttonStyle(.plain)
                 } else {
                     Text(post.body).font(.subheadline).lineSpacing(2)
                         .foregroundStyle(post.title == nil ? Color.primary : Color.secondary)
-                        .lineLimit(isExpanded ? nil : 5).fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(isExpanded ? nil : 5)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture {
-            if !post.hasMedia && shouldConceal { revealSensitive() }
-            else { withAnimation(.easeInOut(duration: 0.2)) { isExpanded.toggle() }; store.markAsRead(postID: post.id) }
+            if !post.hasMedia && shouldConceal {
+                revealSensitive()
+            } else {
+                withAnimation(.easeInOut(duration: 0.2)) { isExpanded.toggle() }
+                store.markAsRead(postID: post.id)
+            }
         }
     }
 
@@ -328,14 +728,21 @@ private struct CompanionPostCard: View {
             if images.count > 1 {
                 TabView(selection: $currentPhotoIndex) {
                     ForEach(Array(images.enumerated()), id: \.offset) { idx, url in
-                        Color(.tertiarySystemFill).overlay { CachedAsyncImage(url: url, maxPixelSize: 960, contentMode: .fill) }.clipped().tag(idx)
+                        Color(.tertiarySystemFill)
+                            .overlay { CachedAsyncImage(url: url, maxPixelSize: 960, contentMode: .fill) }
+                            .clipped()
+                            .tag(idx)
                     }
                 }
-                .tabViewStyle(.page(indexDisplayMode: .automatic)).frame(height: 248).blur(radius: shouldConceal ? 26 : 0)
+                .tabViewStyle(.page(indexDisplayMode: .automatic))
+                .frame(height: 248)
+                .blur(radius: shouldConceal ? 26 : 0)
             } else if let firstURL = images.first {
-                Color(.tertiarySystemFill).frame(height: 236)
+                Color(.tertiarySystemFill)
+                    .frame(height: 236)
                     .overlay { CachedAsyncImage(url: firstURL, maxPixelSize: 960, contentMode: .fill) }
-                    .clipped().blur(radius: shouldConceal ? 26 : 0)
+                    .clipped()
+                    .blur(radius: shouldConceal ? 26 : 0)
             }
 
             if shouldConceal {
@@ -348,7 +755,8 @@ private struct CompanionPostCard: View {
                     }
                     .padding(16)
                 }
-                .contentShape(Rectangle()).onTapGesture(perform: revealSensitive)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: revealSensitive)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -356,8 +764,10 @@ private struct CompanionPostCard: View {
                 HStack(spacing: 6) {
                     if images.count > 1 { overlayChip("\(min(currentPhotoIndex + 1, images.count)) / \(images.count)") }
                     if post.isSensitive && store.settings.blurSensitiveMedia {
-                        Button { withAnimation(.easeInOut(duration: 0.2)) { revealedSensitive = false } } label: { overlayChip("Hide", systemImage: "eye.slash") }
-                            .buttonStyle(.plain)
+                        Button { withAnimation(.easeInOut(duration: 0.2)) { revealedSensitive = false } } label: {
+                            overlayChip("Hide", systemImage: "eye.slash")
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(10)
@@ -375,72 +785,57 @@ private struct CompanionPostCard: View {
         TagPill(text: text, systemImage: systemImage, tint: Color.black.opacity(0.68), foreground: .white, filled: true)
     }
 
-    private func videoBanner(url: URL) -> some View {
+    private func linkRow(url: URL, icon: String, iconFont: Font, title: String, subtitle: String?, markRead: Bool) -> some View {
         Link(destination: url) {
-            HStack(spacing: 10) {
-                Image(systemName: "play.circle.fill").font(.title3).foregroundStyle(theme.tint)
+            HStack(spacing: subtitle == nil ? 7 : 10) {
+                Image(systemName: icon).font(iconFont).foregroundStyle(theme.tint)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Video Attachment").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                    Text(post.videoDurationLabel ?? "Open in browser").font(.caption).foregroundStyle(.secondary)
+                    Text(title)
+                        .font(subtitle == nil ? .caption.weight(.medium) : .subheadline.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    if let subtitle { Text(subtitle).font(.caption).foregroundStyle(Color.secondary) }
                 }
-                Spacer()
-                Image(systemName: "arrow.up.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            .padding(10).background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(.tertiarySystemFill)))
-        }
-    }
-
-    private func externalLinkChip(url: URL) -> some View {
-        Link(destination: url) {
-            HStack(spacing: 7) {
-                Image(systemName: "link").font(.caption.weight(.semibold)).foregroundStyle(theme.tint)
-                Text(post.externalLinkDomain ?? url.host ?? url.absoluteString).font(.caption.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
                 Spacer(minLength: 4)
-                Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold)).foregroundStyle(Color.secondary)
             }
-            .padding(.horizontal, 11).padding(.vertical, 8.5)
-            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color(.tertiarySystemFill)))
+            .padding(.horizontal, subtitle == nil ? 11 : 10)
+            .padding(.vertical, subtitle == nil ? 8.5 : 10)
+            .background(RoundedRectangle(cornerRadius: subtitle == nil ? 11 : 12, style: .continuous).fill(Color(.tertiarySystemFill)))
         }
-        .simultaneousGesture(TapGesture().onEnded { store.markAsRead(postID: post.id) })
+        .simultaneousGesture(TapGesture().onEnded { if markRead { store.markAsRead(postID: post.id) } })
     }
 
     private var actionBar: some View {
-        HStack(spacing: 4) {
-            Button { act(.light) { store.toggleLike(postID: post.id) } } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: AppBrand.platformName == "Reddit" ? "arrow.up" : (post.isLiked ? "heart.fill" : "heart"))
-                    Text(SocialPost.formatCount(post.likeCount)).font(.caption.weight(.medium)).monospacedDigit().fixedSize(horizontal: true, vertical: false)
-                }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(post.isLiked ? (AppBrand.platformName == "Reddit" ? Color.orange : Color.pink) : Color.secondary)
-                .padding(.horizontal, 6).padding(.vertical, 6)
-            }
-            .buttonStyle(.plain)
+        let isReddit = AppBrand.platformName == "Reddit"
+        return HStack(spacing: 4) {
+            metricButton(
+                isReddit ? "arrow.up" : (post.isLiked ? "heart.fill" : "heart"),
+                count: post.likeCount,
+                tint: post.isLiked ? (isReddit ? Color.orange : Color.pink) : Color.secondary
+            ) { act(.light) { store.toggleLike(postID: post.id) } }
 
-            if AppBrand.platformName == "Reddit" {
+            if isReddit {
                 Button { act(.light) { store.toggleDownvote(postID: post.id) } } label: {
-                    Image(systemName: "arrow.down").font(.subheadline.weight(.semibold))
-                        .foregroundStyle(post.isDownvoted ? Color.indigo : Color.secondary).padding(.horizontal, 6).padding(.vertical, 6)
+                    Image(systemName: "arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(post.isDownvoted ? Color.indigo : Color.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
                 }
                 .buttonStyle(.plain)
             } else {
-                Button { act(.light) { store.toggleRepost(postID: post.id) } } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.2.squarepath")
-                        if post.repostCount > 0 {
-                            Text(SocialPost.formatCount(post.repostCount)).font(.caption.weight(.medium)).monospacedDigit().fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(post.isReposted ? Color.green : Color.secondary)
-                    .padding(.horizontal, 6).padding(.vertical, 6)
+                metricButton("arrow.2.squarepath", count: post.repostCount > 0 ? post.repostCount : nil, tint: post.isReposted ? Color.green : Color.secondary) {
+                    act(.light) { store.toggleRepost(postID: post.id) }
                 }
-                .buttonStyle(.plain)
             }
 
             Spacer(minLength: 4)
 
             Button { act(.medium) { store.toggleQueue(postID: post.id) } } label: {
-                isQueued ? TagPill.accent("Queued", icon: "clock.badge.checkmark.fill", theme: theme) : TagPill.neutral("Watch", icon: "applewatch")
+                isQueued
+                    ? TagPill.accent("Queued", icon: "clock.badge.checkmark.fill", theme: theme)
+                    : TagPill.neutral("Watch", icon: "applewatch")
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isQueued ? "Remove from Watch Queue" : "Send to Watch Queue")
@@ -453,18 +848,42 @@ private struct CompanionPostCard: View {
             }
             if let shareURL = post.webURL {
                 ShareLink(item: shareURL, subject: Text(post.title ?? post.author), message: Text(post.speakableSummary)) {
-                    Image(systemName: "square.and.arrow.up").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).frame(width: 30, height: 30)
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 30, height: 30)
                 }
-                .buttonStyle(.plain).accessibilityLabel("Share post")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Share post")
             }
         }
     }
 
+    private func metricButton(_ symbol: String, count: Int?, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                if let count {
+                    Text(SocialPost.formatCount(count)).font(.caption.weight(.medium)).monospacedDigit().fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(.plain)
+    }
+
     private func iconButton(_ systemImage: String, active: Bool, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: systemImage).font(.subheadline.weight(.semibold)).foregroundStyle(active ? theme.tint : Color.secondary).frame(width: 30, height: 30)
+            Image(systemName: systemImage)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(active ? theme.tint : Color.secondary)
+                .frame(width: 30, height: 30)
         }
-        .buttonStyle(.plain).accessibilityLabel(label)
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private func revealSensitive() {
@@ -474,6 +893,8 @@ private struct CompanionPostCard: View {
     }
 
     private func act(_ haptic: UIImpactFeedbackGenerator.FeedbackStyle, _ work: () -> Void) {
-        Haptics.fire(haptic, enabled: store.settings.hapticsEnabled); work(); store.markAsRead(postID: post.id)
+        Haptics.fire(haptic, enabled: store.settings.hapticsEnabled)
+        work()
+        store.markAsRead(postID: post.id)
     }
 }

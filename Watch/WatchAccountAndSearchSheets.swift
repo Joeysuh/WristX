@@ -8,75 +8,168 @@ struct WatchAccountSheet: View {
 
     @State private var newLabel = ""
     @State private var newHandle = ""
-    @State private var newIsPrivateWeb = true
+    @State private var newIsPrivateWeb = false
+    @State private var showingEditActive = false
 
+    private var accent: Color { store.settings.resolvedAccent }
+    private var accentForeground: Color { store.settings.resolvedAccentForeground }
     private var canCreate: Bool { !newLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Switch Account") {
+                Section {
+                    WatchPrimaryListButton(title: "Sign In on Watch", symbol: "person.badge.key.fill", minHeight: 42, accent: accent, accentForeground: accentForeground) {
+                        if let url = URL(string: AppBrand.loginWebURLString) {
+                            dismiss()
+                            webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+                        }
+                    }
+                } footer: {
+                    Text(store.activeAccount.ephemeralWebSession
+                         ? "\(store.activeAccount.label) uses a private web session."
+                         : "\(store.activeAccount.label) keeps its real \(AppBrand.platformName) sign-in on Watch.")
+                }
+
+                Section("Accounts") {
                     ForEach(store.accounts) { account in
                         Button {
                             WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                            store.switchAccount(to: account.id); dismiss()
+                            store.switchAccount(to: account.id)
+                            dismiss()
                             if account.hasLiveNativeSource { Task { await store.refreshFeed() } }
                         } label: {
                             HStack(spacing: 8) {
                                 WatchAvatar(text: account.badgeInitial, colorHex: account.colorHex, size: 24)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(account.label).font(.footnote.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
-                                    Text("\(account.handle) · \(account.modeLabel)").font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1)
-                                    Text("\(store.savedCount(for: account.id)) saved · \(store.searchHistoryCount(for: account.id)) searches")
-                                        .font(.system(size: 9)).foregroundStyle(.secondary.opacity(0.85)).lineLimit(1)
+                                    Text(account.label)
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(Color.white)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                    Text(accountSubtitle(account))
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(Color.secondary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
                                 }
                                 Spacer(minLength: 2)
                                 if account.id == store.activeAccountID {
-                                    Image(systemName: "checkmark.circle.fill").font(.footnote).foregroundStyle(store.settings.resolvedAccent)
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.footnote)
+                                        .foregroundStyle(accent)
                                 }
                             }
+                            .padding(.vertical, 2)
                         }
                     }
                     .onDelete { offsets in
-                        offsets.compactMap { store.accounts.indices.contains($0) ? store.accounts[$0].id : nil }.forEach { store.deleteAccount(id: $0) }
+                        guard store.accounts.count > 1 else { return }
+                        offsets.compactMap { store.accounts.indices.contains($0) ? store.accounts[$0].id : nil }
+                            .forEach { store.deleteAccount(id: $0) }
                     }
+                    .deleteDisabled(store.accounts.count <= 1)
                 }
 
-                Section {
+                Section("Active Account") {
                     Button {
-                        if let url = URL(string: AppBrand.loginWebURLString) {
-                            dismiss()
-                            webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
-                        }
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        showingEditActive = true
                     } label: {
-                        Label("Sign In / Switch Web Login", systemImage: "person.badge.key.fill")
-                            .font(.footnote.weight(.medium)).foregroundStyle(store.settings.resolvedAccent)
+                        Label("Edit \(store.activeAccount.label)", systemImage: "pencil").font(.footnote)
                     }
-                } footer: {
-                    Text(store.activeAccount.ephemeralWebSession
-                         ? "\(store.activeAccount.label) uses an isolated private web session."
-                         : "\(store.activeAccount.label) keeps its Live Web sign-in on Watch.")
+                    Toggle("Private Session", isOn: Binding(
+                        get: { store.activeAccount.ephemeralWebSession },
+                        set: { value in
+                            let current = store.activeAccount
+                            store.updateActiveAccount(label: current.label, handle: current.handle, colorHex: current.colorHex, ephemeralWebSession: value)
+                        }
+                    ))
+                    .font(.footnote)
                 }
 
-                Section("Add Profile") {
-                    TextField("Name (e.g. Work)", text: $newLabel).font(.caption)
+                Section("Add Account") {
+                    TextField("Account Name", text: $newLabel).font(.caption)
                     TextField(AppBrand.platformName == "X" ? "@handle (optional)" : "u/user (optional)", text: $newHandle)
-                        .font(.caption).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Toggle("Private Web Session", isOn: $newIsPrivateWeb).font(.caption)
+                        .font(.caption)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Toggle("Private Session", isOn: $newIsPrivateWeb).font(.caption)
                     Button {
                         let colorHex = AccountProfile.paletteHexes[store.accounts.count % AccountProfile.paletteHexes.count]
                         store.addAccount(label: newLabel, handle: newHandle, colorHex: colorHex, ephemeralWebSession: newIsPrivateWeb)
                         WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
-                        newLabel = ""; newHandle = ""; dismiss()
+                        newLabel = ""
+                        newHandle = ""
+                        newIsPrivateWeb = false
+                        dismiss()
                     } label: {
-                        Label("Create & Switch", systemImage: "plus.circle.fill")
+                        Label("Add & Switch", systemImage: "plus.circle.fill")
                             .font(.footnote.weight(.semibold))
-                            .foregroundStyle(canCreate ? store.settings.resolvedAccent : .secondary)
+                            .foregroundStyle(canCreate ? accent : Color.secondary)
                     }
-                    .tint(store.settings.resolvedAccent).disabled(!canCreate)
+                    .disabled(!canCreate)
                 }
             }
             .navigationTitle("Accounts")
+            .sheet(isPresented: $showingEditActive) { EditAccountWatchSheet(account: store.activeAccount) }
+        }
+    }
+
+    private func accountSubtitle(_ account: AccountProfile) -> String {
+        let handle = account.handle.trimmed
+        return handle.isEmpty ? account.modeLabel : "\(handle) · \(account.modeLabel)"
+    }
+}
+
+private struct EditAccountWatchSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var label: String
+    @State private var handle: String
+    @State private var colorHex: String
+    @State private var isPrivateWeb: Bool
+
+    init(account: AccountProfile) {
+        _label = State(initialValue: account.label)
+        _handle = State(initialValue: account.handle)
+        _colorHex = State(initialValue: account.colorHex)
+        _isPrivateWeb = State(initialValue: account.ephemeralWebSession)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Profile") {
+                    TextField("Account Name", text: $label).font(.caption)
+                    TextField(AppBrand.platformName == "X" ? "@handle (optional)" : "u/user (optional)", text: $handle)
+                        .font(.caption)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section("Badge Color") {
+                    WatchSwatchGrid(
+                        items: AccountProfile.paletteHexes,
+                        color: { Color(hex: $0) },
+                        isSelected: { colorHex.caseInsensitiveCompare($0) == .orderedSame },
+                        label: { "Color \($0)" },
+                        onSelect: { hex in
+                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                            colorHex = hex
+                        }
+                    )
+                }
+                Section {
+                    Toggle("Private Session", isOn: $isPrivateWeb).font(.footnote)
+                }
+                WatchPrimaryListButton(title: "Save Changes", minHeight: 38, accent: store.settings.resolvedAccent, accentForeground: store.settings.resolvedAccentForeground) {
+                    store.updateActiveAccount(label: label, handle: handle, colorHex: colorHex, ephemeralWebSession: isPrivateWeb)
+                    WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
+                    dismiss()
+                }
+            }
+            .navigationTitle("Edit Account")
         }
     }
 }
@@ -86,10 +179,10 @@ private enum WatchSearchFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var symbolName: String {
         switch self {
-        case .all: return "line.3.horizontal.decrease"
-        case .photos: return "photo"
-        case .videos: return "play.rectangle.fill"
-        case .saved: return "bookmark.fill"
+        case .all: "line.3.horizontal.decrease"
+        case .photos: "photo"
+        case .videos: "play.rectangle.fill"
+        case .saved: "bookmark.fill"
         }
     }
 }
@@ -106,7 +199,14 @@ struct WatchSearchSheet: View {
     @State private var isSearching = false
     @State private var selectedPostID: String?
 
+    private var accent: Color { store.settings.resolvedAccent }
+    private var accentForeground: Color { store.settings.resolvedAccentForeground }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var deduplicatedPool: [SocialPost] {
+        var seen = Set<String>()
+        return (store.posts + store.savedPosts + store.queuedPosts).filter { seen.insert($0.id).inserted }
+    }
 
     private var displayedMatches: [SocialPost] {
         let needle = trimmedQuery.lowercased()
@@ -127,106 +227,107 @@ struct WatchSearchSheet: View {
         }
     }
 
-    private var deduplicatedPool: [SocialPost] {
-        var seen = Set<String>()
-        return (store.posts + store.savedPosts + store.queuedPosts).filter { seen.insert($0.id).inserted }
-    }
-
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    TextField("Dictate or type search...", text: $query)
-                        .font(.footnote).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .onSubmit { runSearch(query) }
-                    if !trimmedQuery.isEmpty {
-                        Button { runSearch(trimmedQuery) } label: {
+                    TextField("Dictate or type...", text: $query)
+                        .font(.footnote)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { runPrimarySearch(trimmedQuery) }
+
+                    WatchPrimaryListButton(
+                        title: trimmedQuery.isEmpty ? "Browse Live \(AppBrand.platformName)" : "Search Live \(AppBrand.platformName)",
+                        symbol: "magnifyingglass",
+                        minHeight: 42,
+                        accent: accent,
+                        accentForeground: accentForeground
+                    ) { openWebSearch(trimmedQuery) }
+
+                    if !trimmedQuery.isEmpty && store.settings.hasLiveNativeSource {
+                        Button { runNativeSearch(trimmedQuery) } label: {
                             HStack {
-                                Label(store.settings.hasLiveNativeSource ? "Search Native Feed" : "Search Live \(AppBrand.platformName)", systemImage: "magnifyingglass")
-                                    .font(.footnote.weight(.semibold)).foregroundStyle(store.settings.resolvedAccent)
+                                Label("Search Native Feed", systemImage: "text.magnifyingglass").font(.footnote.weight(.medium))
                                 Spacer()
                                 if isSearching { ProgressView().scaleEffect(0.65) }
                             }
                         }
-                        if store.settings.hasLiveNativeSource {
-                            Button { openWebSearch(trimmedQuery) } label: {
-                                Label("Open in Live Web", systemImage: "safari").font(.caption).foregroundStyle(.secondary)
-                            }
+                    }
+
+                    if !trimmedQuery.isEmpty {
+                        Button { pinQueryAsFeed(trimmedQuery) } label: {
+                            Label("Pin as Watch Feed", systemImage: "pin.fill").font(.caption)
                         }
-                        Button {
-                            if let parsed = AppBrand.parseChannelInput(trimmedQuery) {
-                                store.addChannel(parsed); store.recordLocalSearch(trimmedQuery)
-                                WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled); dismiss()
-                                Task { await store.refreshFeed(channel: parsed) }
-                            }
-                        } label: { Label("Pin as Watch Feed", systemImage: "pin.fill").font(.caption) }
                     }
                 } footer: {
                     HStack(spacing: 4) {
                         Image(systemName: "lock.fill").font(.system(size: 8.5))
-                        Text("Watch-only (\(store.activeAccount.label)) · Private from iPhone")
-                    }
-                }
-
-                Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            ForEach(WatchSearchFilter.allCases) { filter in
-                                WatchFilterPill(title: filter.rawValue, symbol: filter.symbolName, isSelected: activeFilter == filter,
-                                                accent: store.settings.resolvedAccent, accentForeground: store.settings.resolvedAccentForeground) {
-                                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); activeFilter = filter
-                                }
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                    .listRowInsets(EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 2))
-                    .listRowBackground(Color.clear)
-                }
-
-                if !displayedMatches.isEmpty {
-                    Section("\(activeFilter == .all ? "Matches" : activeFilter.rawValue) (\(displayedMatches.count))") {
-                        ForEach(displayedMatches.prefix(12)) { post in
-                            Button { selectedPostID = post.id } label: {
-                                VStack(alignment: .leading, spacing: 2.5) {
-                                    Text(post.title ?? post.body).font(.caption.weight(.medium)).lineLimit(2)
-                                    HStack(spacing: 4) {
-                                        if post.videoURL != nil || !post.allImageURLs.isEmpty {
-                                            Image(systemName: post.videoURL != nil ? "play.rectangle.fill" : "photo")
-                                                .font(.system(size: 8.5)).foregroundStyle(store.settings.resolvedAccent)
-                                        }
-                                        if post.isBookmarked {
-                                            Image(systemName: "bookmark.fill").font(.system(size: 8.5)).foregroundStyle(.secondary)
-                                        }
-                                        Text("\(post.community ?? post.author) · \(post.relativeTime)")
-                                            .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if activeFilter != .all {
-                    Section(activeFilter.rawValue) {
-                        HStack {
-                            Text("No \(activeFilter.rawValue.lowercased()) matches").font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Show All") { WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); activeFilter = .all }
-                                .font(.caption2.weight(.semibold)).foregroundStyle(store.settings.resolvedAccent).buttonStyle(.plain)
-                        }
+                        Text("Watch-only · Never synced to iPhone")
                     }
                 }
 
                 if !store.localSearches.isEmpty {
                     Section("Watch Recent (\(store.localSearches.count))") {
                         ForEach(store.localSearches) { entry in
-                            Button { query = entry.query; runSearch(entry.query) } label: {
-                                Label(entry.query, systemImage: "clock.arrow.circlepath").font(.caption).lineLimit(1)
+                            Button {
+                                query = entry.query
+                                runPrimarySearch(entry.query)
+                            } label: {
+                                Label(entry.query, systemImage: "clock.arrow.circlepath")
+                                    .font(.caption)
+                                    .lineLimit(1)
                             }
                         }
                         .onDelete { store.removeLocalSearch(at: $0) }
+
                         Button(role: .destructive) {
-                            store.clearLocalSearches(); WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                        } label: { Label("Clear Watch History", systemImage: "trash").font(.caption) }
+                            store.clearLocalSearches()
+                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        } label: {
+                            Label("Clear Watch History", systemImage: "trash").font(.caption)
+                        }
+                    }
+                }
+
+                if !deduplicatedPool.isEmpty || !liveResults.isEmpty {
+                    Section {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 2), spacing: 5) {
+                            ForEach(WatchSearchFilter.allCases) { filter in
+                                WatchFilterPill(
+                                    title: filter.rawValue,
+                                    symbol: filter.symbolName,
+                                    isSelected: activeFilter == filter,
+                                    accent: accent,
+                                    accentForeground: accentForeground,
+                                    expand: true
+                                ) {
+                                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                                    activeFilter = filter
+                                }
+                            }
+                        }
+                        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                        .listRowBackground(Color.clear)
+                    }
+
+                    if !displayedMatches.isEmpty {
+                        Section("\(activeFilter == .all ? "Saved & Queued Matches" : activeFilter.rawValue) (\(displayedMatches.count))") {
+                            ForEach(displayedMatches.prefix(12)) { post in
+                                Button { openMatch(post) } label: {
+                                    WatchPostSummaryRow(post: post, accent: accent)
+                                }
+                            }
+                        }
+                    } else if activeFilter != .all {
+                        Section(activeFilter.rawValue) {
+                            Button("Show All") {
+                                WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                                activeFilter = .all
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                        }
                     }
                 }
             }
@@ -240,23 +341,54 @@ struct WatchSearchSheet: View {
         "\(post.title ?? "") \(post.body) \(post.author) \(post.handle) \(post.community ?? "")".lowercased().contains(needle)
     }
 
-    private func runSearch(_ raw: String) {
+    private func pinQueryAsFeed(_ q: String) {
+        guard let parsed = AppBrand.parseChannelInput(q) else { return }
+        store.addChannel(parsed)
+        store.activeChannel = parsed
+        store.recordLocalSearch(q)
+        WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
+        if store.settings.hasLiveNativeSource {
+            dismiss()
+            Task { await store.refreshFeed(channel: parsed) }
+        } else if let url = parsed.webURL {
+            dismiss()
+            webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+        }
+    }
+
+    private func runPrimarySearch(_ raw: String) {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        if store.settings.hasLiveNativeSource { runNativeSearch(clean) }
+        else { openWebSearch(clean) }
+    }
+
+    private func runNativeSearch(_ clean: String) {
         WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-        store.recordLocalSearch(clean)
-        if store.settings.hasLiveNativeSource {
-            lastLiveQuery = clean; isSearching = true
-            Task { liveResults = await store.runLiveNativeSearch(query: clean); isSearching = false }
-        } else {
-            openWebSearch(clean)
+        lastLiveQuery = clean
+        isSearching = true
+        Task {
+            let results = await store.runLiveNativeSearch(query: clean)
+            guard lastLiveQuery == clean else { return }
+            isSearching = false
+            if trimmedQuery == clean { liveResults = results }
         }
     }
 
     private func openWebSearch(_ q: String) {
-        store.recordLocalSearch(q)
+        if !q.isEmpty { store.recordLocalSearch(q) }
         guard let url = AppBrand.searchWebURL(query: q) else { return }
         dismiss()
         webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+    }
+
+    private func openMatch(_ post: SocialPost) {
+        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+        if post.isWebOnlyItem, let url = post.webURL {
+            dismiss()
+            webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+        } else {
+            selectedPostID = post.id
+        }
     }
 }

@@ -18,23 +18,10 @@ struct AccentTheme {
         }
     }
 
-    var pillFill: Color {
-        preset == .monochrome && scheme == .light ? Color(white: 0.12) : preset.color
-    }
-
-    var pillForeground: Color {
-        if preset == .monochrome { return scheme == .light ? .white : .black }
-        return preset == .amber ? .black : .white
-    }
-
-    var prominentForeground: Color {
-        if preset == .monochrome { return scheme == .light ? .white : .black }
-        return preset == .amber && scheme == .dark ? .black : .white
-    }
-
-    var pillBorder: Color {
-        preset == .monochrome && scheme == .dark ? Color.white.opacity(0.24) : .clear
-    }
+    var pillFill: Color { preset == .monochrome && scheme == .light ? Color(white: 0.12) : preset.color }
+    var pillForeground: Color { preset == .monochrome ? (scheme == .light ? .white : .black) : (preset == .amber ? .black : .white) }
+    var prominentForeground: Color { preset == .monochrome ? (scheme == .light ? .white : .black) : (preset == .amber && scheme == .dark ? .black : .white) }
+    var pillBorder: Color { preset == .monochrome && scheme == .dark ? Color.white.opacity(0.24) : .clear }
 }
 
 enum Haptics {
@@ -84,7 +71,7 @@ struct TagPill: View {
         .padding(.vertical, 3.5)
         .background(Capsule().fill(filled ? tint : tint.opacity(0.14)))
         .overlay(Capsule().strokeBorder(border, lineWidth: 0.7))
-        .foregroundStyle(foreground ?? (filled ? .white : tint))
+        .foregroundStyle(foreground ?? (filled ? Color.white : tint))
         .fixedSize(horizontal: true, vertical: false)
     }
 }
@@ -105,7 +92,7 @@ private struct AddEntryRow: View {
     @Binding var text: String
     let onAdd: () -> Void
 
-    private var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var isEmpty: Bool { text.trimmed.isEmpty }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -128,8 +115,10 @@ private struct AddEntryRow: View {
 struct CompanionContentView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openURL) private var openURL
+    @StateObject private var webController = LiveWebController()
     @State private var selectedTab: CompanionTab = .feed
+    @State private var showNativeCards = false
+    @State private var sessionResetNonce = 0
 
     private var theme: AccentTheme { AccentTheme(preset: store.settings.accentPreset, scheme: colorScheme) }
 
@@ -137,22 +126,33 @@ struct CompanionContentView: View {
         ZStack(alignment: .top) {
             TabView(selection: $selectedTab) {
                 CompanionFeedPreviewView(
+                    webController: webController,
+                    showNativeCards: $showNativeCards,
+                    sessionResetNonce: sessionResetNonce,
                     onOpenStudio: { selectedTab = .studio },
-                    onOpenAccounts: { selectedTab = .accounts }
+                    onOpenAccounts: { selectedTab = .accounts },
+                    onSwitchAccount: { switchAccountAndOpenFeed(to: $0, loadingURL: nil) }
                 )
                 .tabItem { Label("Feed", systemImage: "newspaper.fill") }
                 .tag(CompanionTab.feed)
 
-                AccountsTabView(theme: theme)
-                    .tabItem { Label("Accounts", systemImage: "person.2.circle.fill") }
-                    .tag(CompanionTab.accounts)
+                AccountsTabView(
+                    webController: webController,
+                    theme: theme,
+                    sessionResetNonce: $sessionResetNonce,
+                    onSwitchAccount: { switchAccountAndOpenFeed(to: $0, loadingURL: $1) },
+                    onOpenURLInFeed: openURLInLiveFeed,
+                    onAccountCreated: handleAccountCreated
+                )
+                .tabItem { Label("Accounts", systemImage: "person.2.circle.fill") }
+                .tag(CompanionTab.accounts)
 
-                LibraryTabView(theme: theme)
+                LibraryTabView(theme: theme, onOpenURL: openURLInLiveFeed)
                     .tabItem { Label("Library", systemImage: "bookmark.fill") }
                     .badge(store.queuedPosts.count)
                     .tag(CompanionTab.library)
 
-                WatchStudioTabView(theme: theme)
+                WatchStudioTabView(theme: theme, onResetDefaults: resetAllDefaults)
                     .tabItem { Label("Watch Studio", systemImage: "applewatch") }
                     .tag(CompanionTab.studio)
             }
@@ -179,8 +179,56 @@ struct CompanionContentView: View {
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.toastMessage)
         .onChange(of: store.settings) { _, _ in store.persistAndSync(immediate: false) }
         .onContinueUserActivity("com.wrist.viewpost") { activity in
-            selectedTab = .feed
-            if let url = activity.webpageURL { openURL(url) }
+            if let url = activity.webpageURL {
+                openURLInLiveFeed(url)
+            } else {
+                showNativeCards = false
+                selectedTab = .feed
+            }
+        }
+    }
+
+    private func openURLInLiveFeed(_ url: URL) {
+        let key = LiveWebController.sessionKey(accountID: store.activeAccountID, isEphemeral: store.shouldUseEphemeralWebSession, nonce: sessionResetNonce)
+        webController.navigate(to: url, sessionKey: key)
+        showNativeCards = false
+        selectedTab = .feed
+    }
+
+    private func handleAccountCreated(hasNativeSource: Bool) {
+        webController.clearSessionState()
+        if !hasNativeSource, let loginURL = URL(string: AppBrand.loginWebURLString) {
+            let key = LiveWebController.sessionKey(accountID: store.activeAccountID, isEphemeral: store.shouldUseEphemeralWebSession, nonce: sessionResetNonce)
+            webController.navigate(to: loginURL, sessionKey: key)
+        }
+        showNativeCards = hasNativeSource
+        selectedTab = .feed
+    }
+
+    private func switchAccountAndOpenFeed(to accountID: UUID, loadingURL url: URL?) {
+        let switching = (accountID != store.activeAccountID)
+        let target = store.accounts.first { $0.id == accountID }
+        let targetEphemeral = (target?.ephemeralWebSession ?? false) || !store.settings.staySignedInWeb
+        let targetKey = LiveWebController.sessionKey(accountID: accountID, isEphemeral: targetEphemeral, nonce: sessionResetNonce)
+
+        if switching { webController.clearSessionState() }
+        if let url { webController.navigate(to: url, sessionKey: targetKey) }
+        if switching { store.switchAccount(to: accountID) }
+        showNativeCards = false
+        selectedTab = .feed
+    }
+
+    private func resetAllDefaults() {
+        let oldIDs = store.accounts.map(\.id)
+        Task {
+            await webController.purgeActiveWebData()
+            store.resetDefaults()
+            showNativeCards = false
+            webController.clearSessionState()
+            sessionResetNonce += 1
+            for id in oldIDs {
+                await AppStore.purgeWebDataStore(for: id, deleteContainer: true)
+            }
         }
     }
 }
@@ -189,12 +237,20 @@ struct CompanionContentView: View {
 
 private struct AccountsTabView: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject var webController: LiveWebController
     let theme: AccentTheme
+    @Binding var sessionResetNonce: Int
+    let onSwitchAccount: (UUID, URL?) -> Void
+    let onOpenURLInFeed: (URL) -> Void
+    let onAccountCreated: (Bool) -> Void
 
     @State private var searchInput = ""
     @State private var showingAddAccount = false
+    @State private var accountBeingEdited: AccountProfile?
+    @State private var accountPendingSignOut: AccountProfile?
+    @State private var signedInAccountIDs: Set<UUID> = []
 
-    private var trimmedQuery: String { searchInput.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedQuery: String { searchInput.trimmed }
     private var matchedPosts: [SocialPost] {
         trimmedQuery.isEmpty ? [] : Array(store.searchCachedPosts(query: trimmedQuery).prefix(8))
     }
@@ -212,131 +268,235 @@ private struct AccountsTabView: View {
                         Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
                         showingAddAccount = true
                     } label: { Image(systemName: "person.badge.plus") }
-                    .accessibilityLabel("Add Account Profile")
+                    .accessibilityLabel("Add Real Account")
                 }
             }
-            .sheet(isPresented: $showingAddAccount) { AddAccountSheet() }
+            .task(id: "\(store.accounts.count)-\(store.activeAccountID.uuidString)-\(sessionResetNonce)") {
+                await refreshSignedInBadges()
+            }
+            .onChange(of: webController.isSignedIn) { _, signedIn in
+                guard let trackedID = webController.activeAccountID else { return }
+                if signedIn { signedInAccountIDs.insert(trackedID) }
+                else { signedInAccountIDs.remove(trackedID) }
+            }
+            .sheet(isPresented: $showingAddAccount) {
+                AccountEditorSheet(mode: .add, onCreated: onAccountCreated)
+            }
+            .sheet(item: $accountBeingEdited) { account in
+                AccountEditorSheet(mode: .edit(account)) { ephemeralChanged in
+                    if ephemeralChanged {
+                        webController.clearSessionState()
+                        signedInAccountIDs.remove(account.id)
+                        sessionResetNonce += 1
+                    }
+                }
+            }
+            .alert(
+                "Sign Out of \(accountPendingSignOut?.label ?? store.activeAccount.label)?",
+                isPresented: Binding(get: { accountPendingSignOut != nil }, set: { if !$0 { accountPendingSignOut = nil } })
+            ) {
+                Button("Sign Out & Clear Cookies", role: .destructive) {
+                    if let target = accountPendingSignOut {
+                        accountPendingSignOut = nil
+                        signOut(account: target)
+                    }
+                }
+                Button("Cancel", role: .cancel) { accountPendingSignOut = nil }
+            } message: {
+                Text("Clears cookies and site data for this account only. Other signed-in accounts stay connected.")
+            }
         }
     }
 
     private var accountsSection: some View {
         Section {
             ForEach(store.accounts) { account in
-                let isActive = account.id == store.activeAccountID
-                Button {
-                    Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                    store.switchAccount(to: account.id)
-                } label: {
-                    HStack(spacing: 12) {
-                        AvatarBadge(initials: account.badgeInitial, colorHex: account.colorHex, size: 40, ringColor: isActive ? theme.tint : nil)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(account.label).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
-                                TagPill(text: account.modeLabel, tint: account.hasLiveNativeSource ? theme.tint : .secondary)
-                                if account.ephemeralWebSession {
-                                    TagPill(text: "Private Web", systemImage: "hand.raised.fill", tint: .indigo)
-                                }
-                            }
-                            Text("\(account.handle) · \(store.savedCount(for: account.id)) saved · \(store.searchHistoryCount(for: account.id)) searches")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                        if isActive {
-                            Image(systemName: "checkmark.circle.fill").font(.title3).foregroundStyle(theme.tint)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-                .deleteDisabled(store.accounts.count <= 1)
+                accountRow(account)
             }
-            .onDelete { offsets in
-                offsets.compactMap { store.accounts.indices.contains($0) ? store.accounts[$0].id : nil }
-                    .forEach { store.deleteAccount(id: $0) }
+
+            Button {
+                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                accountBeingEdited = store.activeAccount
+            } label: {
+                Label("Rename / Edit \(store.activeAccount.label)", systemImage: "pencil.circle")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.primary)
+            }
+
+            Button(role: .destructive) {
+                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                accountPendingSignOut = store.activeAccount
+            } label: {
+                Label("Sign Out & Clear Cookies", systemImage: "rectangle.portrait.and.arrow.right")
+                    .font(.subheadline.weight(.medium))
             }
 
             Button {
                 Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
                 showingAddAccount = true
             } label: {
-                Label("Add Account Profile", systemImage: "plus.circle.fill")
-                    .font(.body.weight(.medium)).foregroundStyle(theme.tint)
+                Label("Add Real Account", systemImage: "plus.circle.fill")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(theme.tint)
             }
         } header: {
-            Text("Account Profiles")
+            Text("Your Accounts")
         } footer: {
-            Text("Each account isolates saved posts, Watch queue, feed cache, optional feed URL or API token, and private web sessions.")
+            Text("Each account uses its own isolated WebKit cookie store so multiple real \(AppBrand.platformName) accounts stay signed in simultaneously without colliding.")
+        }
+    }
+
+    private func accountRow(_ account: AccountProfile) -> some View {
+        let isActive = account.id == store.activeAccountID
+        let isSignedIn = isAccountSignedIn(account)
+
+        return HStack(spacing: 12) {
+            Button {
+                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                onSwitchAccount(account.id, nil)
+            } label: {
+                HStack(spacing: 12) {
+                    AvatarBadge(initials: account.badgeInitial, colorHex: account.colorHex, size: 40, ringColor: isActive ? theme.tint : nil)
+                        .overlay(alignment: .bottomTrailing) {
+                            if isSignedIn {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 11, height: 11)
+                                    .overlay(Circle().strokeBorder(Color(.secondarySystemGroupedBackground), lineWidth: 2))
+                                    .offset(x: 2, y: 2)
+                            }
+                        }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(account.label).font(.body.weight(.semibold)).foregroundStyle(Color.primary).lineLimit(1)
+                            if isSignedIn {
+                                TagPill(text: "Signed In", tint: .green)
+                            } else if account.ephemeralWebSession {
+                                TagPill(text: "Private", systemImage: "hand.raised.fill", tint: .indigo)
+                            } else if account.hasLiveNativeSource {
+                                TagPill(text: account.modeLabel, tint: theme.tint)
+                            }
+                        }
+                        Text(accountMetaLine(for: account)).font(.caption).foregroundStyle(Color.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if !isSignedIn {
+                Button {
+                    Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                    if let loginURL = URL(string: AppBrand.loginWebURLString) { onSwitchAccount(account.id, loginURL) }
+                } label: {
+                    TagPill.accent("Sign In", theme: theme)
+                }
+                .buttonStyle(.borderless)
+            } else if isActive {
+                Image(systemName: "checkmark.circle.fill").font(.title3).foregroundStyle(theme.tint)
+            }
+        }
+        .padding(.vertical, 3)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if store.accounts.count > 1 {
+                Button(role: .destructive) {
+                    let deletingActive = (account.id == store.activeAccountID)
+                    signedInAccountIDs.remove(account.id)
+                    store.deleteAccount(id: account.id)
+                    if deletingActive {
+                        webController.clearSessionState()
+                        sessionResetNonce += 1
+                    }
+                } label: { Label("Delete", systemImage: "trash") }
+            }
+            Button { accountPendingSignOut = account } label: {
+                Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+            .tint(.orange)
+            Button { openEditor(for: account) } label: { Label("Edit", systemImage: "pencil") }
+                .tint(theme.tint)
+        }
+        .contextMenu {
+            Button { openEditor(for: account) } label: { Label("Rename / Edit Account", systemImage: "pencil") }
+            if let loginURL = URL(string: AppBrand.loginWebURLString) {
+                Button { onSwitchAccount(account.id, loginURL) } label: {
+                    Label("Open Sign In", systemImage: "person.crop.circle.badge.checkmark")
+                }
+            }
+            Button(role: .destructive) { accountPendingSignOut = account } label: {
+                Label("Sign Out & Clear Cookies", systemImage: "rectangle.portrait.and.arrow.right")
+            }
         }
     }
 
     private var searchSection: some View {
         Section {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search \(AppBrand.platformName) on iPhone...", text: $searchInput)
+                Image(systemName: "magnifyingglass").foregroundStyle(Color.secondary)
+                TextField("Search \(AppBrand.platformName)...", text: $searchInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.search)
-                    .onSubmit { store.recordLocalSearch(searchInput) }
+                    .onSubmit { submitLiveSearch(trimmedQuery) }
                 if !searchInput.isEmpty {
                     Button { searchInput = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Color.secondary)
                     }
                     .buttonStyle(.borderless)
                 }
-                if !trimmedQuery.isEmpty, let webURL = AppBrand.searchWebURL(query: trimmedQuery) {
-                    Link(destination: webURL) { TagPill.accent("Web", icon: "safari", theme: theme) }
-                        .buttonStyle(.borderless)
-                        .simultaneousGesture(TapGesture().onEnded { store.recordLocalSearch(trimmedQuery) })
+                if !trimmedQuery.isEmpty {
+                    Button {
+                        Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                        submitLiveSearch(trimmedQuery)
+                    } label: { TagPill.accent("Search", icon: "magnifyingglass", theme: theme) }
+                    .buttonStyle(.borderless)
                 }
             }
 
-            if !trimmedQuery.isEmpty {
-                if matchedPosts.isEmpty {
-                    Label("No loaded posts match \"\(trimmedQuery)\". Tap Web to search live.", systemImage: "doc.text.magnifyingglass")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    ForEach(matchedPosts) { post in
-                        let queued = store.isQueued(post.id)
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(post.title ?? post.body).font(.subheadline.weight(.medium)).lineLimit(2)
-                                Text("\(post.community ?? post.author) · \(post.relativeTime)").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 4)
-                            Button {
-                                Haptics.fire(.medium, enabled: store.settings.hapticsEnabled)
-                                store.toggleQueue(postID: post.id)
-                            } label: {
-                                Image(systemName: queued ? "clock.badge.checkmark.fill" : "clock.badge.plus")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(queued ? theme.tint : Color.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(queued ? "Remove from Watch Queue" : "Send to Watch Queue")
+            if !trimmedQuery.isEmpty && !matchedPosts.isEmpty {
+                ForEach(matchedPosts) { post in
+                    let queued = store.isQueued(post.id)
+                    HStack(spacing: 10) {
+                        Button {
                             if let url = post.webURL {
-                                Link(destination: url) {
-                                    Image(systemName: "arrow.up.right.square").font(.subheadline).foregroundStyle(theme.tint)
-                                }
-                                .buttonStyle(.borderless)
+                                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                                onOpenURLInFeed(url)
                             }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(post.title ?? post.body).font(.subheadline.weight(.medium)).foregroundStyle(Color.primary).lineLimit(2)
+                                Text("\(post.externalLinkDomain ?? post.community ?? post.author) · \(post.relativeTime)").font(.caption).foregroundStyle(Color.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.fire(.medium, enabled: store.settings.hapticsEnabled)
+                            store.toggleQueue(postID: post.id)
+                        } label: {
+                            Image(systemName: queued ? "clock.badge.checkmark.fill" : "clock.badge.plus")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(queued ? theme.tint : Color.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(queued ? "Remove from Watch Queue" : "Send to Watch Queue")
                     }
                 }
             }
 
             ForEach(store.localSearches) { entry in
                 HStack(spacing: 10) {
-                    Image(systemName: "iphone").font(.caption).foregroundStyle(.secondary)
-                    Button { searchInput = entry.query } label: {
-                        Text(entry.query).font(.subheadline).foregroundStyle(.primary).frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "iphone").font(.caption).foregroundStyle(Color.secondary)
+                    Button {
+                        Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                        submitLiveSearch(entry.query)
+                    } label: {
+                        Text(entry.query).font(.subheadline).foregroundStyle(Color.primary).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.borderless)
-                    if let url = AppBrand.searchWebURL(query: entry.query) {
-                        Link(destination: url) {
-                            Image(systemName: "safari").font(.subheadline).foregroundStyle(theme.tint)
-                        }
-                        .buttonStyle(.borderless)
-                    }
+                    Image(systemName: "arrow.up.left").font(.caption2.weight(.semibold)).foregroundStyle(Color.secondary)
                 }
             }
             .onDelete { store.removeLocalSearch(at: $0) }
@@ -349,12 +509,58 @@ private struct AccountsTabView: View {
         } header: {
             Label("iPhone Search · Never Synced to Watch", systemImage: "lock.fill")
         } footer: {
-            Text("Filters loaded posts under \(store.activeAccount.label). History stays strictly on this iPhone.")
+            Text("Opens search directly inside your signed-in \(AppBrand.platformName) feed. History stays strictly on this iPhone.")
         }
+    }
+
+    private func openEditor(for account: AccountProfile) {
+        if account.id != store.activeAccountID { store.switchAccount(to: account.id) }
+        accountBeingEdited = account
+    }
+
+    private func isAccountSignedIn(_ account: AccountProfile) -> Bool {
+        if account.id == store.activeAccountID { return webController.isSignedIn }
+        return !account.ephemeralWebSession && signedInAccountIDs.contains(account.id)
+    }
+
+    private func accountMetaLine(for account: AccountProfile) -> String {
+        let saved = store.savedCount(for: account.id)
+        let handleText = account.handle.trimmed
+        if handleText.isEmpty { return "\(saved) saved · \(store.searchHistoryCount(for: account.id)) searches" }
+        return "\(handleText) · \(saved) saved"
+    }
+
+    private func submitLiveSearch(_ raw: String) {
+        let clean = raw.trimmed
+        guard !clean.isEmpty else { return }
+        store.recordLocalSearch(clean)
+        if let searchURL = AppBrand.searchWebURL(query: clean) { onOpenURLInFeed(searchURL) }
+    }
+
+    private func signOut(account: AccountProfile) {
+        let isActive = (account.id == store.activeAccountID)
+        Task {
+            if isActive { await webController.purgeActiveWebData() }
+            await store.clearWebSession(for: account.id)
+            signedInAccountIDs.remove(account.id)
+            if isActive {
+                webController.clearSessionState()
+                sessionResetNonce += 1
+            }
+        }
+    }
+
+    private func refreshSignedInBadges() async {
+        let existing = await AppStore.existingWebDataStoreIDs()
+        var found = Set<UUID>()
+        for account in store.accounts where !account.ephemeralWebSession && existing.contains(account.id) {
+            if await LiveWebController.checkPersistedSignIn(for: account.id) { found.insert(account.id) }
+        }
+        signedInAccountIDs = found
     }
 }
 
-// MARK: - Tab 3: Library (Saved Offline & Watch Queue)
+// MARK: - Tab 3: Library (Saved & Watch Queue)
 
 private enum LibrarySegment: String, CaseIterable, Identifiable {
     case saved, queue
@@ -365,16 +571,17 @@ private struct LibraryTabView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var speech = SpeechManager.shared
     let theme: AccentTheme
+    let onOpenURL: (URL) -> Void
 
     @State private var segment: LibrarySegment = .saved
     @State private var searchQuery = ""
 
-    private var query: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    private var query: String { searchQuery.trimmed.lowercased() }
     private var displayedPosts: [SocialPost] {
         let source = segment == .saved ? store.savedPosts : store.queuedPosts
         guard !query.isEmpty else { return source }
         return source.filter {
-            "\($0.title ?? "") \($0.body) \($0.author) \($0.handle) \($0.community ?? "") \($0.flairText ?? "")"
+            "\($0.title ?? "") \($0.body) \($0.author) \($0.handle) \($0.community ?? "") \($0.externalLinkDomain ?? "")"
                 .lowercased().contains(query)
         }
     }
@@ -400,7 +607,9 @@ private struct LibraryTabView: View {
                                 systemImage: query.isEmpty ? (segment == .saved ? "bookmark" : "applewatch") : "magnifyingglass"
                             )
                         } description: {
-                            Text(emptyDescription)
+                            Text(query.isEmpty
+                                 ? "Tap Send to Watch or Bookmark while browsing real \(AppBrand.platformName)."
+                                 : "No \(segment == .saved ? "saved" : "queued") items match \"\(searchQuery)\".")
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 24)
@@ -409,21 +618,17 @@ private struct LibraryTabView: View {
                 } else {
                     Section {
                         ForEach(displayedPosts) { post in
-                            LibraryPostRow(post: post, mode: segment, theme: theme)
+                            LibraryPostRow(post: post, mode: segment, theme: theme, onOpenURL: onOpenURL)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button(role: .destructive) { remove(ids: [post.id]) } label: {
-                                        Label("Remove", systemImage: "trash")
-                                    }
+                                    Button(role: .destructive) { remove(ids: [post.id]) } label: { Label("Remove", systemImage: "trash") }
                                 }
-                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                    leadingSwipeAction(for: post)
-                                }
+                                .swipeActions(edge: .leading, allowsFullSwipe: true) { leadingSwipeAction(for: post) }
                         }
                         .onDelete { offsets in
                             remove(ids: Set(offsets.compactMap { displayedPosts.indices.contains($0) ? displayedPosts[$0].id : nil }))
                         }
                     } header: {
-                        Text("\(store.activeAccount.label) · \(segment == .saved ? "Saved Offline" : "Synced to Apple Watch")")
+                        Text("\(store.activeAccount.label) · \(segment == .saved ? "Saved" : "Synced to Apple Watch")")
                     }
                 }
             }
@@ -431,7 +636,7 @@ private struct LibraryTabView: View {
             .searchable(
                 text: $searchQuery,
                 placement: .navigationBarDrawer(displayMode: .always),
-                prompt: segment == .saved ? "Filter saved posts..." : "Filter Watch queue..."
+                prompt: segment == .saved ? "Filter saved items..." : "Filter Watch queue..."
             )
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -470,13 +675,6 @@ private struct LibraryTabView: View {
         }
     }
 
-    private var emptyDescription: String {
-        if !query.isEmpty { return "No \(segment == .saved ? "saved" : "queued") posts match \"\(searchQuery)\"." }
-        return segment == .saved
-            ? "Bookmark posts on iPhone or Apple Watch to read offline under \(store.activeAccount.label)."
-            : "Tap Watch on any Feed card to queue posts for offline Apple Watch reading."
-    }
-
     private func remove(ids: Set<String>) {
         if segment == .saved {
             store.removeSavedPost(at: IndexSet(store.savedPosts.enumerated().compactMap { ids.contains($0.element.id) ? $0.offset : nil }))
@@ -492,36 +690,51 @@ private struct LibraryPostRow: View {
     let post: SocialPost
     let mode: LibrarySegment
     let theme: AccentTheme
+    let onOpenURL: (URL) -> Void
 
     private var isSpeaking: Bool { speech.isSpeaking(postID: post.id) }
     private var isQueued: Bool { store.isQueued(post.id) }
     private var isBlurred: Bool { post.isSensitive && store.settings.blurSensitiveMedia }
+    private var sourceLabel: String { post.externalLinkDomain ?? post.community ?? post.author }
+    private var showBodyLine: Bool {
+        guard let title = post.title, !title.isEmpty else { return false }
+        return !post.body.isEmpty && post.body != title && post.body != post.webURLString
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 12) {
-                if let thumbURL = post.imageURL ?? post.allImageURLs.first {
-                    Color(.tertiarySystemFill)
-                        .frame(width: 60, height: 60)
-                        .overlay { CachedAsyncImage(url: thumbURL, maxPixelSize: 220, contentMode: .fill).blur(radius: isBlurred ? 10 : 0) }
-                        .clipped()
-                        .overlay {
-                            if isBlurred {
-                                Image(systemName: "eye.slash.fill").font(.caption).foregroundStyle(.white)
-                                    .padding(5).background(Circle().fill(Color.black.opacity(0.58)))
+            Button {
+                if let url = post.webURL {
+                    Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                    onOpenURL(url)
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    if let thumbURL = post.imageURL ?? post.allImageURLs.first {
+                        Color(.tertiarySystemFill)
+                            .frame(width: 60, height: 60)
+                            .overlay { CachedAsyncImage(url: thumbURL, maxPixelSize: 220, contentMode: .fill).blur(radius: isBlurred ? 10 : 0) }
+                            .clipped()
+                            .overlay {
+                                if isBlurred {
+                                    Image(systemName: "eye.slash.fill").font(.caption).foregroundStyle(.white)
+                                        .padding(5).background(Circle().fill(Color.black.opacity(0.58)))
+                                }
                             }
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(post.title ?? post.body).font(.subheadline.weight(.semibold)).lineLimit(2)
-                    if let title = post.title, !title.isEmpty, !post.body.isEmpty, post.body != title {
-                        Text(post.body).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
                     }
-                    Text("\(post.community ?? post.author) · \(post.relativeTime)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(post.title ?? post.body).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary).lineLimit(2)
+                        if showBodyLine { Text(post.body).font(.caption).foregroundStyle(Color.secondary).lineLimit(1) }
+                        Text("\(sourceLabel) · \(post.relativeTime)").font(.caption).foregroundStyle(Color.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(Color.secondary.opacity(0.6)).padding(.top, 4)
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
             HStack(spacing: 8) {
                 Button {
@@ -553,8 +766,7 @@ private struct LibraryPostRow: View {
                 Spacer(minLength: 4)
                 if let url = post.webURL {
                     ShareLink(item: url, subject: Text(post.title ?? post.author), message: Text(post.speakableSummary)) {
-                        Image(systemName: "square.and.arrow.up").font(.subheadline.weight(.semibold))
-                            .foregroundStyle(theme.tint).frame(width: 28, height: 28)
+                        Image(systemName: "square.and.arrow.up").font(.subheadline.weight(.semibold)).foregroundStyle(theme.tint).frame(width: 28, height: 28)
                     }
                     .buttonStyle(.borderless)
                 }
@@ -569,6 +781,7 @@ private struct LibraryPostRow: View {
 private struct WatchStudioTabView: View {
     @EnvironmentObject private var store: AppStore
     let theme: AccentTheme
+    let onResetDefaults: () -> Void
 
     @State private var newChannelInput = ""
     @State private var newMuteWord = ""
@@ -577,34 +790,32 @@ private struct WatchStudioTabView: View {
     @State private var cacheUsageLabel = WatchImageCache.shared.formattedDiskUsage()
     @State private var showingBackupSheet = false
     @State private var showingResetConfirmation = false
-
-    private static let rssPresets: [(String, String)] = [
-        ("NASA News", "https://www.nasa.gov/rss/dyn/breaking_news.rss"),
-        ("Hacker News", "https://hnrss.org/frontpage"),
-        ("TechCrunch", "https://techcrunch.com/feed/")
-    ]
+    @State private var showOptionalFeed = false
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    WatchOLEDPreviewCard(theme: theme) {
+                    WatchOLEDDeviceCard(theme: theme) {
                         Haptics.fire(.medium, enabled: store.settings.hapticsEnabled)
                         store.persistAndSync(immediate: true)
                     }
                     .listRowInsets(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14))
                 }
                 appearanceSection
-                feedSourceSection
-                playbackPrivacySection
+                watchExperienceSection
                 feedsAndFiltersSections
+                optionalFeedSection
                 backupStorageSection
             }
             .navigationTitle("Watch Studio")
-            .onAppear { cacheUsageLabel = WatchImageCache.shared.formattedDiskUsage() }
+            .onAppear {
+                cacheUsageLabel = WatchImageCache.shared.formattedDiskUsage()
+                if store.settings.hasLiveNativeSource { showOptionalFeed = true }
+            }
             .sheet(isPresented: $showingBackupSheet) { BackupRestoreSheet(theme: theme) }
             .alert("Reset Defaults?", isPresented: $showingResetConfirmation) {
-                Button("Reset", role: .destructive) { store.resetDefaults() }
+                Button("Reset", role: .destructive, action: onResetDefaults)
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Resets Watch settings, accounts, pinned feeds, and iPhone search history to factory defaults.")
@@ -618,7 +829,7 @@ private struct WatchStudioTabView: View {
                 HStack {
                     Text("Accent Theme").font(.subheadline.weight(.medium))
                     Spacer()
-                    Text(store.settings.accentPreset.label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(store.settings.accentPreset.label).font(.caption.weight(.semibold)).foregroundStyle(Color.secondary)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
@@ -632,9 +843,7 @@ private struct WatchStudioTabView: View {
                                 VStack(spacing: 5) {
                                     Circle().fill(preset.color).frame(width: 34, height: 34)
                                         .overlay(Circle().strokeBorder(preset == .monochrome ? Color.primary.opacity(0.28) : Color.black.opacity(0.08), lineWidth: 0.9))
-                                        .overlay {
-                                            if selected { Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(preset.foregroundOnAccent) }
-                                        }
+                                        .overlay { if selected { Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(preset.foregroundOnAccent) } }
                                         .padding(3)
                                         .overlay(Circle().strokeBorder(selected ? sw.tint : .clear, lineWidth: 2))
                                     Text(preset.label).font(.system(size: 10, weight: selected ? .semibold : .regular))
@@ -660,107 +869,55 @@ private struct WatchStudioTabView: View {
         }
     }
 
-    private var feedSourceSection: some View {
-        Section {
-            Toggle("Isolated Private Web Session", isOn: Binding(
-                get: { store.activeAccount.ephemeralWebSession },
-                set: { val in
-                    let a = store.activeAccount
-                    store.updateActiveAccount(label: a.label, handle: a.handle, colorHex: a.colorHex, ephemeralWebSession: val)
-                }
-            ))
-            TextField("Custom Feed URL (RSS / Atom / JSON Feed)", text: $store.settings.customFeedURL)
-                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    Text("Free presets:").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                    ForEach(Self.rssPresets, id: \.0) { name, url in
-                        let active = store.settings.customFeedURL == url
-                        Button {
-                            Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                            store.settings.customFeedURL = url
-                            store.persistAndSync(immediate: true)
-                            Task { await store.refreshFeed() }
-                        } label: { active ? TagPill.accent(name, theme: theme) : TagPill.neutral(name) }
-                        .buttonStyle(.plain)
-                    }
-                    if !store.settings.customFeedURL.isEmpty {
-                        Button {
-                            Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                            store.settings.customFeedURL = ""
-                            store.persistAndSync(immediate: true)
-                        } label: { TagPill(text: "Clear", tint: .red) }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            SecureField(AppBrand.apiTokenPlaceholder, text: $store.settings.apiToken)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button {
-                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                Task { await store.testAPIConnection() }
-            } label: {
-                HStack {
-                    Label("Test Live Connection", systemImage: "bolt.horizontal.circle").foregroundStyle(theme.tint)
-                    Spacer()
-                    if store.isTestingConnection { ProgressView() }
-                    else if let r = store.lastTestResult { TagPill(text: "\(r.latencyMs) ms", tint: r.ok ? .green : .orange).monospacedDigit() }
-                }
-            }
-            .disabled(store.isTestingConnection)
-            if let r = store.lastTestResult {
-                Label("\(r.summary) (\(r.latencyMs) ms)", systemImage: r.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(r.ok ? Color.green : Color.orange)
-            }
-        } header: {
-            Text("\(store.activeAccount.label) · Feed Source")
-        } footer: {
-            Text(AppBrand.apiSetupHint)
-        }
-    }
-
-    private var playbackPrivacySection: some View {
-        Section("Playback & Privacy") {
+    private var watchExperienceSection: some View {
+        Section("Watch Experience") {
+            Toggle("Auto-Open Live Web", isOn: Binding(get: { store.settings.launchMode == .liveWeb }, set: { store.settings.launchMode = $0 ? .liveWeb : .nativeCards }))
+            Toggle("Stay Signed In on Watch", isOn: $store.settings.staySignedInWeb)
+            Toggle("Haptics", isOn: $store.settings.hapticsEnabled)
             Toggle("Auto-Play Videos", isOn: $store.settings.autoPlayVideos)
             Toggle("Muted by Default", isOn: $store.settings.mutedByDefault)
             Toggle("Media Only (Photos & Videos)", isOn: $store.settings.mediaOnly)
             Toggle("Hide Read Posts", isOn: $store.settings.hideReadPosts)
             Toggle("Blur Spoilers & NSFW", isOn: $store.settings.blurSensitiveMedia)
             if AppBrand.platformName == "X" { Toggle("Hide Reposts", isOn: $store.settings.hideReposts) }
-            Toggle("Haptic Clicks", isOn: $store.settings.hapticsEnabled)
-            Toggle("Stay Signed In (Main Live Web)", isOn: $store.settings.staySignedInWeb)
         }
     }
 
     @ViewBuilder
     private var feedsAndFiltersSections: some View {
-        Section("Pinned Watch Feeds") {
+        Section {
             AddEntryRow(placeholder: AppBrand.inputPlaceholder, buttonTitle: "Add", tint: theme.tint, disableAutocorrect: true, text: $newChannelInput) {
                 channelError = nil
                 guard let parsed = AppBrand.parseChannelInput(newChannelInput) else {
-                    channelError = "Enter a valid feed name or URL."; return
+                    channelError = "Enter a valid feed name or URL."
+                    return
                 }
-                store.addChannel(parsed); newChannelInput = ""
+                store.addChannel(parsed)
+                newChannelInput = ""
             }
-            if let channelError { Text(channelError).font(.caption).foregroundStyle(.red) }
+            if let channelError { Text(channelError).font(.caption).foregroundStyle(Color.red) }
             ForEach(store.channels) { ch in
                 HStack(spacing: 12) {
                     Image(systemName: ch.symbolName).foregroundStyle(theme.tint).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(ch.title).font(.body.weight(.medium))
-                        Text(ch.webURLString).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(ch.webURLString).font(.caption).foregroundStyle(Color.secondary).lineLimit(1)
                     }
                 }
             }
             .onDelete { store.deleteChannels(at: $0) }
+        } header: {
+            Text(AppBrand.platformName == "Reddit" ? "Pinned Subreddits" : "Pinned X Feeds")
+        } footer: {
+            Text("Pinned items sync directly to the Feed strip and Apple Watch.")
         }
 
         Section("Watch Quick Replies") {
             AddEntryRow(placeholder: "Add 1-tap Watch reply...", buttonTitle: "Add", tint: theme.tint, text: $newQuickReply) {
-                let clean = newQuickReply.trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = newQuickReply.trimmed
                 if !clean.isEmpty && !store.settings.quickReplies.contains(clean) {
-                    store.settings.quickReplies.append(clean); store.persistAndSync(immediate: false)
+                    store.settings.quickReplies.append(clean)
+                    store.persistAndSync(immediate: false)
                 }
                 newQuickReply = ""
             }
@@ -774,24 +931,67 @@ private struct WatchStudioTabView: View {
 
         Section("Muted Keywords") {
             AddEntryRow(placeholder: "Hide posts containing...", buttonTitle: "Mute", tint: theme.tint, disableAutocorrect: true, text: $newMuteWord) {
-                let clean = newMuteWord.trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = newMuteWord.trimmed
                 if !clean.isEmpty && !store.settings.mutedKeywords.contains(clean) {
-                    store.settings.mutedKeywords.append(clean); store.persistAndSync(immediate: false)
+                    store.settings.mutedKeywords.append(clean)
+                    store.persistAndSync(immediate: false)
                 }
                 newMuteWord = ""
             }
             ForEach(store.settings.mutedKeywords, id: \.self) { Label($0, systemImage: "speaker.slash").font(.subheadline) }
                 .onDelete { offsets in
                     for i in offsets.sorted(by: >) where store.settings.mutedKeywords.indices.contains(i) { store.settings.mutedKeywords.remove(at: i) }
-                    store.persistAndSync(immediate: false)
                 }
         }
+    }
+
+    private var optionalFeedSection: some View {
+        Section {
+            DisclosureGroup(isExpanded: $showOptionalFeed) {
+                TextField("RSS / Atom / JSON Feed URL", text: $store.settings.customFeedURL)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                SecureField(AppBrand.apiTokenPlaceholder, text: $store.settings.apiToken)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button {
+                    Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                    Task { await store.testAPIConnection() }
+                } label: {
+                    HStack {
+                        Label("Test Connection", systemImage: "bolt.horizontal.circle").foregroundStyle(theme.tint)
+                        Spacer()
+                        if store.isTestingConnection { ProgressView() }
+                        else if let r = store.lastTestResult { TagPill(text: "\(r.latencyMs) ms", tint: r.ok ? .green : .orange).monospacedDigit() }
+                    }
+                }
+                .disabled(store.isTestingConnection)
+                if let r = store.lastTestResult {
+                    Label("\(r.summary) (\(r.latencyMs) ms)", systemImage: r.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(r.ok ? Color.green : Color.orange)
+                }
+                if store.settings.hasLiveNativeSource {
+                    Button(role: .destructive) {
+                        store.settings.customFeedURL = ""
+                        store.settings.apiToken = ""
+                        store.lastTestResult = nil
+                        store.persistAndSync(immediate: true)
+                    } label: { Label("Clear Custom Feed & Token", systemImage: "xmark.circle").font(.subheadline) }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("Custom RSS / API Feed").font(.subheadline.weight(.medium)).foregroundStyle(Color.primary)
+                    Spacer()
+                    if store.settings.hasLiveNativeSource { TagPill(text: "Active", tint: .green) }
+                    else { Text("Optional").font(.caption).foregroundStyle(Color.secondary) }
+                }
+            }
+        } header: { Text("Advanced") } footer: { Text(AppBrand.apiSetupHint) }
     }
 
     private var backupStorageSection: some View {
         Section {
             Button {
-                Haptics.fire(.light, enabled: store.settings.hapticsEnabled); showingBackupSheet = true
+                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                showingBackupSheet = true
             } label: {
                 HStack {
                     Label("Export / Import JSON Backup", systemImage: "arrow.up.arrow.down.circle").foregroundStyle(theme.tint)
@@ -800,12 +1000,13 @@ private struct WatchStudioTabView: View {
                 }
             }
             Button {
-                Haptics.fire(.light, enabled: store.settings.hapticsEnabled); store.clearReadHistory()
+                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                store.clearReadHistory()
             } label: {
                 HStack {
-                    Label("Clear Read History", systemImage: "eye.slash").foregroundStyle(.primary)
+                    Label("Clear Read History", systemImage: "eye.slash").foregroundStyle(Color.primary)
                     Spacer()
-                    Text(store.readPostIDs.isEmpty ? "Empty" : "\(store.readPostIDs.count) read").font(.caption).foregroundStyle(.secondary)
+                    Text(store.readPostIDs.isEmpty ? "Empty" : "\(store.readPostIDs.count) read").font(.caption).foregroundStyle(Color.secondary)
                 }
             }
             Button {
@@ -814,25 +1015,23 @@ private struct WatchStudioTabView: View {
                 cacheUsageLabel = WatchImageCache.shared.formattedDiskUsage()
             } label: {
                 HStack {
-                    Label("Clear Media Cache", systemImage: "internaldrive").foregroundStyle(.primary)
+                    Label("Clear Media Cache", systemImage: "internaldrive").foregroundStyle(Color.primary)
                     Spacer()
-                    Text(cacheUsageLabel).font(.caption).foregroundStyle(.secondary)
+                    Text(cacheUsageLabel).font(.caption).foregroundStyle(Color.secondary)
                 }
             }
             Button(role: .destructive) { showingResetConfirmation = true } label: {
                 Label("Reset Defaults", systemImage: "arrow.counterclockwise")
             }
-        } header: {
-            Text("Backup & Storage")
-        } footer: {
-            Text("JSON backups include accounts, Watch settings, feeds, saved posts, and Watch queue. Device-local searches are excluded.")
+        } header: { Text("Backup & Storage") } footer: {
+            Text("JSON backups include accounts, Watch settings, pinned feeds, saved items, and Watch queue. Device-local searches are excluded.")
         }
     }
 }
 
-// MARK: - Live Miniature Apple Watch OLED Preview
+// MARK: - Live Miniature Apple Watch OLED Card
 
-private struct WatchOLEDPreviewCard: View {
+private struct WatchOLEDDeviceCard: View {
     @EnvironmentObject private var store: AppStore
     let theme: AccentTheme
     let onSyncNow: () -> Void
@@ -876,12 +1075,12 @@ private struct WatchOLEDPreviewCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text(AppBrand.appName).font(.headline)
-                    TagPill(text: "v4.0", tint: theme.tint)
+                    TagPill(text: "v5.0", tint: theme.tint)
                 }
                 HStack(spacing: 6) {
                     AvatarBadge(initials: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 17)
-                    Text("\(store.activeAccount.label) · \(store.activeAccount.modeLabel)")
-                        .font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                    Text("\(store.activeAccount.label) · \(store.activeAccount.displaySubtitle)")
+                        .font(.caption.weight(.medium)).foregroundStyle(Color.secondary).lineLimit(1)
                 }
                 HStack(spacing: 6) {
                     Circle().fill(syncColor).frame(width: 7, height: 7)
@@ -890,7 +1089,7 @@ private struct WatchOLEDPreviewCard: View {
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .background(Capsule().fill(syncColor.opacity(0.14)))
                 Text("\(store.queuedPosts.count) queued · \(store.postsReadToday) read today")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    .font(.caption2).foregroundStyle(Color.secondary).lineLimit(1)
                 Button(action: onSyncNow) {
                     Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
                         .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7.5)
@@ -913,8 +1112,10 @@ private struct WatchOLEDPreviewCard: View {
                 Text("10:09").font(.system(size: 8, weight: .semibold)).monospacedDigit().foregroundStyle(.white.opacity(0.9))
             }
             HStack(spacing: 3) {
-                Image(systemName: store.settings.launchMode == .liveWeb ? "safari.fill" : store.activeChannel.symbolName).font(.system(size: 6.5, weight: .bold))
-                Text(store.settings.launchMode == .liveWeb ? "Live Web" : store.activeChannel.title).font(.system(size: 7.5, weight: .bold)).lineLimit(1)
+                Image(systemName: store.settings.launchMode == .liveWeb ? "safari.fill" : store.activeChannel.symbolName)
+                    .font(.system(size: 6.5, weight: .bold))
+                Text(store.settings.launchMode == .liveWeb ? "Live \(AppBrand.platformName)" : store.activeChannel.title)
+                    .font(.system(size: 7.5, weight: .bold)).lineLimit(1)
             }
             .padding(.horizontal, 6).padding(.vertical, 2.5)
             .background(Capsule().fill(watchAccent)).foregroundStyle(watchFG)
@@ -930,8 +1131,7 @@ private struct WatchOLEDPreviewCard: View {
                                 .padding(.horizontal, 5).padding(.vertical, 2)
                                 .background(Capsule().fill(Color.black.opacity(0.55))).padding(4)
                         }
-                    Text(AppBrand.platformName == "Reddit" ? "Top discussion" : "Live headline")
-                        .font(.system(size: titleSize, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                    Text(store.activeChannel.title).font(.system(size: titleSize, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
                     Text("Spin Crown to scroll").font(.system(size: max(7, titleSize - 1.2))).foregroundStyle(Color(white: 0.65)).lineLimit(1)
                     HStack(spacing: 8) {
                         Image(systemName: AppBrand.platformName == "Reddit" ? "arrow.up" : "heart.fill").foregroundStyle(watchAccent)
@@ -940,12 +1140,11 @@ private struct WatchOLEDPreviewCard: View {
                     }
                     .font(.system(size: 7.5, weight: .semibold))
                 }
-                .padding(6)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(white: 0.11)))
+                .padding(6).background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(white: 0.11)))
             } else {
                 VStack(spacing: 4) {
-                    compactRow(AppBrand.platformName == "Reddit" ? "r/technology" : "@SpaceX")
-                    compactRow(AppBrand.platformName == "Reddit" ? "r/apple" : "@NASA")
+                    compactRow(store.channels.first?.title ?? "Home")
+                    compactRow(store.channels.dropFirst().first?.title ?? "Saved")
                 }
             }
             Spacer(minLength: 0)
@@ -957,7 +1156,7 @@ private struct WatchOLEDPreviewCard: View {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(watchAccent).frame(width: 2.5, height: 22)
             VStack(alignment: .leading, spacing: 1.5) {
                 Text(title).font(.system(size: titleSize, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
-                Text("Compact OLED row").font(.system(size: max(7, titleSize - 1.2))).foregroundStyle(Color(white: 0.65)).lineLimit(1)
+                Text("Pinned feed").font(.system(size: max(7, titleSize - 1.2))).foregroundStyle(Color(white: 0.65)).lineLimit(1)
             }
             Spacer(minLength: 0)
         }
@@ -966,27 +1165,60 @@ private struct WatchOLEDPreviewCard: View {
     }
 }
 
-// MARK: - Sheets
+// MARK: - Unified Add / Edit Account Sheet
 
-private struct AddAccountSheet: View {
+private enum AccountEditorMode {
+    case add
+    case edit(AccountProfile)
+}
+
+private struct AccountEditorSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    @State private var label = ""
-    @State private var handle = ""
-    @State private var selectedHex = AccountProfile.paletteHexes[2]
+
+    private let isEditing: Bool
+    private let originalEphemeral: Bool
+    private let onComplete: (Bool) -> Void
+
+    @State private var label: String
+    @State private var handle: String
+    @State private var selectedHex: String
+    @State private var ephemeralWeb: Bool
     @State private var customFeedURL = ""
     @State private var apiToken = ""
-    @State private var ephemeralWeb = true
+    @State private var showOptionalFeed = false
+
+    init(mode: AccountEditorMode, onCreated: @escaping (Bool) -> Void = { _ in }) {
+        self.onComplete = onCreated
+        switch mode {
+        case .add:
+            isEditing = false
+            originalEphemeral = false
+            _label = State(initialValue: "")
+            _handle = State(initialValue: "")
+            _selectedHex = State(initialValue: AccountProfile.paletteHexes[2])
+            _ephemeralWeb = State(initialValue: false)
+        case .edit(let account):
+            isEditing = true
+            originalEphemeral = account.ephemeralWebSession
+            _label = State(initialValue: account.label)
+            _handle = State(initialValue: account.handle)
+            _selectedHex = State(initialValue: account.colorHex)
+            _ephemeralWeb = State(initialValue: account.ephemeralWebSession)
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Profile") {
-                    TextField("Account Name (e.g. Alt, Work)", text: $label)
+                Section("Account Details") {
+                    TextField(isEditing ? "Account Name" : "Account Name (e.g. Personal, Work)", text: $label)
                     TextField(AppBrand.platformName == "X" ? "@handle (optional)" : "u/username (optional)", text: $handle)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                     HStack(spacing: 10) {
-                        Text("Badge Color"); Spacer()
+                        Text("Badge Color")
+                        Spacer()
                         ForEach(AccountProfile.paletteHexes, id: \.self) { hex in
                             Button { selectedHex = hex } label: {
                                 Circle().fill(Color(hex: hex)).frame(width: 24, height: 24)
@@ -996,27 +1228,49 @@ private struct AddAccountSheet: View {
                         }
                     }
                 }
+
                 Section {
-                    Toggle("Isolated Private Web Session", isOn: $ephemeralWeb)
-                    TextField("Custom Feed URL (RSS / Atom / JSON)", text: $customFeedURL)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    SecureField(AppBrand.apiTokenPlaceholder, text: $apiToken)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Toggle("Private Session (Don't Save Cookies)", isOn: $ephemeralWeb)
                 } footer: {
-                    Text("Isolate alt or guest accounts so Live Web logins never collide with your primary account.")
+                    Text(isEditing
+                         ? "Changing Private Session reloads this account's web session immediately."
+                         : "Leave off to keep this account signed in separately alongside your other accounts.")
+                }
+
+                if !isEditing {
+                    Section {
+                        DisclosureGroup("Optional RSS / API Feed", isExpanded: $showOptionalFeed) {
+                            TextField("RSS / Atom / JSON Feed URL", text: $customFeedURL)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                            SecureField(AppBrand.apiTokenPlaceholder, text: $apiToken)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        }
+                    }
                 }
             }
-            .navigationTitle("Add Account")
+            .navigationTitle(isEditing ? "Edit Account" : "Add Real Account")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
-                        store.addAccount(label: label, handle: handle, colorHex: selectedHex, apiToken: apiToken, customFeedURL: customFeedURL, ephemeralWebSession: ephemeralWeb)
-                        dismiss()
-                    }
-                    .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(isEditing ? "Save" : "Add", action: submit)
+                        .disabled(label.trimmed.isEmpty)
                 }
             }
+        }
+    }
+
+    private func submit() {
+        if isEditing {
+            store.updateActiveAccount(label: label, handle: handle, colorHex: selectedHex, ephemeralWebSession: ephemeralWeb)
+            let changed = (ephemeralWeb != originalEphemeral)
+            dismiss()
+            onComplete(changed)
+        } else {
+            let hasNativeSource = !customFeedURL.trimmed.isEmpty || !apiToken.trimmed.isEmpty
+            store.addAccount(label: label, handle: handle, colorHex: selectedHex, apiToken: apiToken, customFeedURL: customFeedURL, ephemeralWebSession: ephemeralWeb)
+            dismiss()
+            onComplete(hasNativeSource)
         }
     }
 }
@@ -1025,6 +1279,7 @@ private struct BackupRestoreSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     let theme: AccentTheme
+
     @State private var exportedJSON = ""
     @State private var copied = false
     @State private var importInput = ""
@@ -1035,8 +1290,8 @@ private struct BackupRestoreSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Label("Includes accounts, Watch settings, pinned feeds, saved posts, and Watch queue. Device-local searches are excluded.", systemImage: "lock.shield.fill")
-                        .font(.caption).foregroundStyle(.secondary).symbolRenderingMode(.hierarchical)
+                    Label("Includes accounts, Watch settings, pinned feeds, saved items, and Watch queue. Device-local searches are excluded.", systemImage: "lock.shield.fill")
+                        .font(.caption).foregroundStyle(Color.secondary).symbolRenderingMode(.hierarchical)
                 }
                 Section("Export Backup") {
                     Button {
@@ -1045,25 +1300,37 @@ private struct BackupRestoreSheet: View {
                         copied = true
                     } label: {
                         Label(copied ? "Copied Backup JSON" : "Copy Backup JSON to Clipboard", systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(copied ? Color.green : theme.tint)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(copied ? Color.green : theme.tint)
                     }
                     if !exportedJSON.isEmpty {
                         ScrollView {
-                            Text(exportedJSON).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                            Text(exportedJSON)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(Color.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
                         }
                         .frame(maxHeight: 110)
                     }
                 }
                 Section {
                     Button {
-                        if let clip = UIPasteboard.general.string, !clip.isEmpty { importInput = clip; statusMessage = nil }
-                        else { importOK = false; statusMessage = "Clipboard does not contain text." }
+                        if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                            importInput = clip
+                            statusMessage = nil
+                        } else {
+                            importOK = false
+                            statusMessage = "Clipboard does not contain text."
+                        }
                     } label: {
                         Label("Paste from Clipboard", systemImage: "doc.on.clipboard").foregroundStyle(theme.tint)
                     }
-                    TextEditor(text: $importInput).font(.system(.caption, design: .monospaced)).frame(minHeight: 120)
-                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    TextEditor(text: $importInput)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(minHeight: 120)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
                     Button {
                         let ok = store.importBackupJSON(importInput)
                         importOK = ok
@@ -1071,15 +1338,13 @@ private struct BackupRestoreSheet: View {
                     } label: {
                         Label("Restore Backup", systemImage: "arrow.down.doc.fill").font(.subheadline.weight(.semibold)).foregroundStyle(theme.tint)
                     }
-                    .disabled(importInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(importInput.trimmed.isEmpty)
                     if let statusMessage {
                         Label(statusMessage, systemImage: importOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .font(.caption).foregroundStyle(importOK ? Color.green : Color.orange)
                     }
-                } header: {
-                    Text("Import / Restore Backup")
-                } footer: {
-                    Text("Restoring replaces current accounts, settings, feeds, saved posts, and queue while keeping device-local searches private.")
+                } header: { Text("Import / Restore Backup") } footer: {
+                    Text("Restoring replaces current accounts, settings, feeds, saved items, and queue while keeping device-local searches private.")
                 }
             }
             .navigationTitle("Backup & Restore")

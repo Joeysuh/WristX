@@ -34,9 +34,9 @@ enum MediaQualityMode: String, Codable, CaseIterable, Identifiable {
 }
 
 enum WatchLaunchMode: String, Codable, CaseIterable, Identifiable {
-    case nativeCards, liveWeb
+    case liveWeb, nativeCards
     var id: String { rawValue }
-    var label: String { self == .nativeCards ? "Native OLED Cards" : "Instant Free Live Web" }
+    var label: String { self == .liveWeb ? "Real Live \(AppBrand.platformName)" : "Native Cards (Feed/API)" }
 }
 
 enum AppAccentPreset: String, Codable, CaseIterable, Identifiable {
@@ -80,21 +80,26 @@ struct AccountProfile: Identifiable, Codable, Equatable, Hashable {
     var colorHex: String
     var apiToken: String = ""
     var customFeedURL: String = ""
-    /// Isolates Live Web in an ephemeral session so cookies never mix with the primary account.
+    /// Isolates Live Web in an ephemeral session so cookies never persist or mix.
     var ephemeralWebSession: Bool = false
 
     var badgeInitial: String {
-        label.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "A"
+        let source = handle.trimmed.isEmpty ? label.trimmed : handle.trimmed.replacingOccurrences(of: "u/", with: "").replacingOccurrences(of: "@", with: "")
+        return source.first.map { String($0).uppercased() } ?? "A"
     }
 
     var hasLiveNativeSource: Bool {
         !apiToken.trimmed.isEmpty || !customFeedURL.trimmed.isEmpty
     }
 
+    var displaySubtitle: String {
+        handle.trimmed.isEmpty ? modeLabel : handle
+    }
+
     var modeLabel: String {
-        if !customFeedURL.trimmed.isEmpty { return "Live Feed URL" }
-        if !apiToken.trimmed.isEmpty { return "Live API" }
-        return ephemeralWebSession ? "Private Web" : "Free Web"
+        if !customFeedURL.trimmed.isEmpty { return "Custom Feed" }
+        if !apiToken.trimmed.isEmpty { return "API Connected" }
+        return ephemeralWebSession ? "Private Session" : "Live Account"
     }
 }
 
@@ -112,7 +117,7 @@ struct WatchQOLSettings: Codable, Equatable {
     var sortOrder: FeedSortOrder = .hot
     var mediaQuality: MediaQualityMode = .auto
     var accentPreset: AppAccentPreset = .platform
-    var launchMode: WatchLaunchMode = .nativeCards
+    var launchMode: WatchLaunchMode = .liveWeb
     var autoPlayVideos: Bool = true
     var mutedByDefault: Bool = true
     var mediaOnly: Bool = false
@@ -149,7 +154,7 @@ extension WatchQOLSettings {
         sortOrder = try c.val(.sortOrder, .hot)
         mediaQuality = try c.val(.mediaQuality, .auto)
         accentPreset = try c.val(.accentPreset, .platform)
-        launchMode = try c.val(.launchMode, .nativeCards)
+        launchMode = try c.val(.launchMode, .liveWeb)
         autoPlayVideos = try c.val(.autoPlayVideos, true)
         mutedByDefault = try c.val(.mutedByDefault, true)
         mediaOnly = try c.val(.mediaOnly, false)

@@ -27,7 +27,7 @@ final class FeedAPIClient {
             return FeedPage(posts: try await UniversalFeedParser.fetch(urlString: custom), nextCursor: nil)
         }
         let token = settings.apiToken.trimmed
-        guard !token.isEmpty else { return FeedPage(posts: AppBrand.previewPosts, nextCursor: nil) }
+        guard !token.isEmpty else { return FeedPage(posts: [], nextCursor: nil) }
 
         let endpointURL: URL
         if channel.query.hasPrefix("@") {
@@ -132,7 +132,7 @@ final class FeedAPIClient {
 
     private func liveToken(_ settings: WatchQOLSettings, postID: String) -> String? {
         let token = settings.apiToken.trimmed
-        guard !token.isEmpty, !postID.hasPrefix("wx-preview"), !postID.hasPrefix("local-") else { return nil }
+        guard !token.isEmpty, !postID.hasPrefix("web-"), !postID.hasPrefix("local-") else { return nil }
         return token
     }
 

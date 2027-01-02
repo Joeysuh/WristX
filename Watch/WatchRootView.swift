@@ -4,254 +4,480 @@ import WatchKit
 struct WatchRootView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var webLauncher: WatchWebLauncher
+    @Environment(\.scenePhase) private var scenePhase
 
-    @State private var activeIndex = 0
-    @State private var visibleCompactIDs: [String] = []
+    @State private var visiblePostIDs: Set<String> = []
     @State private var showingMenu = false
     @State private var showingAccounts = false
     @State private var showingSearch = false
     @State private var showingCollections = false
     @State private var collectionsInitialTab: WatchCollectionTab = .saved
     @State private var showingCompose = false
+    @State private var showingAddFeed = false
     @State private var selectedPostID: String?
     @State private var zoomGallery: PhotoGalleryItem?
     @State private var didAutoLaunchWeb = false
+    @State private var menuTransitionTask: Task<Void, Never>?
 
     private var accent: Color { store.settings.resolvedAccent }
     private var accentForeground: Color { store.settings.resolvedAccentForeground }
-    private var showProgressBar: Bool { store.settings.viewStyle == .bigCard && !store.visiblePosts.isEmpty }
-
     private var activePostID: String? {
-        let items = store.visiblePosts
-        guard !items.isEmpty else { return nil }
-        if store.settings.viewStyle == .bigCard { return items.indices.contains(activeIndex) ? items[activeIndex].id : nil }
-        return visibleCompactIDs.first ?? items.first?.id
+        store.visiblePosts.first { visiblePostIDs.contains($0.id) }?.id ?? store.visiblePosts.first?.id
+    }
+    private var isPresentingOverlay: Bool {
+        showingMenu || showingAccounts || showingSearch || showingCollections || showingCompose || showingAddFeed || selectedPostID != nil || zoomGallery != nil
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
-            feedContent.padding(.top, showProgressBar ? 34 : 30)
-
-            VStack(spacing: 3) {
-                topChromeBar
-                if showProgressBar { WatchProgressBar(current: activeIndex + 1, total: store.visiblePosts.count, accent: accent) }
-                if let toast = store.toastMessage {
-                    toastPill(toast, isError: store.toastIsError).transition(.move(edge: .top).combined(with: .opacity))
+        NavigationStack {
+            Group {
+                if store.settings.hasLiveNativeSource { nativeFeedList }
+                else { liveLauncherList }
+            }
+            .navigationTitle(store.settings.hasLiveNativeSource ? store.activeChannel.title : AppBrand.appName)
+            .toolbar {
+                if store.settings.hasLiveNativeSource {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            didAutoLaunchWeb = true
+                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                            showingMenu = true
+                        } label: {
+                            Image(systemName: "line.3.horizontal").font(.system(size: 13, weight: .semibold))
+                        }
+                        .accessibilityLabel("Feeds and settings")
+                    }
                 }
             }
         }
-        .animation(.easeOut(duration: 0.2), value: store.toastMessage)
+        // Separate native feed refresh from one-shot cold-start Live Web launch so switching accounts never traps the user.
+        .task(id: store.settings.hasLiveNativeSource) {
+            if store.settings.hasLiveNativeSource { await store.refreshFeed() }
+        }
         .task {
-            if store.settings.hasLiveNativeSource {
-                await store.refreshFeed()
-            } else if store.settings.launchMode == .liveWeb, !didAutoLaunchWeb {
-                didAutoLaunchWeb = true
-                if let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    guard !Task.isCancelled else { return }
-                    webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
-                }
-            }
+            guard !didAutoLaunchWeb else { return }
+            didAutoLaunchWeb = true
+            guard !store.settings.hasLiveNativeSource, store.settings.launchMode == .liveWeb,
+                  let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) else { return }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, scenePhase == .active, !store.settings.hasLiveNativeSource,
+                  store.settings.launchMode == .liveWeb, !webLauncher.isOpening, !isPresentingOverlay else { return }
+            webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
         }
-        .task(id: activePostID) {
-            guard let postID = activePostID, !store.isRead(postID) else { return }
+        .task(id: store.settings.hasLiveNativeSource ? activePostID : nil) {
+            guard store.settings.hasLiveNativeSource, let postID = activePostID, !store.isRead(postID) else { return }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled else { return }
             store.markAsRead(postID: postID)
         }
-        .onChange(of: store.visiblePosts.count) { _, newCount in
-            if newCount == 0 { activeIndex = 0 }
-            else if activeIndex >= newCount && !(store.hasMorePages && activeIndex == newCount) { activeIndex = max(0, newCount - 1) }
-        }
-        .onChange(of: store.activeAccountID) { _, _ in activeIndex = 0; visibleCompactIDs = [] }
-        .onChange(of: store.activeChannel.id) { _, _ in activeIndex = 0; visibleCompactIDs = [] }
-        .onChange(of: activeIndex) { _, idx in
-            store.prefetchMedia(around: idx)
-            if store.hasMorePages && idx >= max(0, store.visiblePosts.count - 2) { Task { await store.loadMoreIfNeeded() } }
-        }
+        .onChange(of: store.activeAccountID) { _, _ in visiblePostIDs.removeAll() }
+        .onChange(of: store.activeChannel.id) { _, _ in visiblePostIDs.removeAll() }
+        .onDisappear { menuTransitionTask?.cancel() }
         .sheet(isPresented: $showingMenu) {
             WatchMenuSheet(
-                canJumpToTop: activeIndex > 0,
                 onOpenCompose: { presentAfterMenu { showingCompose = true } },
                 onOpenAccounts: { presentAfterMenu { showingAccounts = true } },
                 onOpenSearch: { presentAfterMenu { showingSearch = true } },
-                onJumpToTop: { presentAfterMenu { withAnimation(.easeOut(duration: 0.2)) { activeIndex = 0 } } },
-                onOpenCollections: { tab in collectionsInitialTab = tab; presentAfterMenu { showingCollections = true } }
+                onOpenAddFeed: { presentAfterMenu { showingAddFeed = true } },
+                onOpenCollections: { tab in
+                    collectionsInitialTab = tab
+                    presentAfterMenu { showingCollections = true }
+                }
             )
         }
         .sheet(isPresented: $showingAccounts) { WatchAccountSheet() }
         .sheet(isPresented: $showingSearch) { WatchSearchSheet() }
         .sheet(isPresented: $showingCollections) { WatchCollectionsView(initialTab: collectionsInitialTab) }
         .sheet(isPresented: $showingCompose) { QuickComposeWatchSheet() }
+        .sheet(isPresented: $showingAddFeed) { PinFeedWatchSheet() }
         .sheet(item: Binding(postID: $selectedPostID)) { PostDetailWatchView(postID: $0.id) }
         .sheet(item: $zoomGallery) { ZoomablePhotoSheet(urls: $0.urls, initialIndex: $0.initialIndex, caption: $0.caption) }
     }
 
     private func presentAfterMenu(_ action: @escaping () -> Void) {
+        didAutoLaunchWeb = true
+        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
         showingMenu = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: action)
-    }
-
-    // MARK: - Top Chrome
-
-    private var topChromeBar: some View {
-        HStack(spacing: 5) {
-            Button { WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); showingMenu = true } label: {
-                HStack(spacing: 4) {
-                    if store.isLoading { ProgressView().scaleEffect(0.52).frame(width: 11.5, height: 11.5) }
-                    else { BrandMarkView(size: 11.5) }
-                    Text(store.activeChannel.title).font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white).lineLimit(1)
-                    Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 8).frame(minHeight: 23)
-                .background(Capsule().fill(WatchPalette.surface).overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)))
-            }
-            .buttonStyle(.plain).accessibilityLabel("Feeds, compose, and settings")
-
-            Spacer(minLength: 3)
-
-            Button { WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); showingAccounts = true } label: {
-                WatchAvatar(text: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 23, bordered: true)
-            }
-            .buttonStyle(.plain).accessibilityLabel("Switch account, current \(store.activeAccount.label)")
-
-            Button { WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); showingSearch = true } label: {
-                Image(systemName: "magnifyingglass").font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92)).frame(width: 23, height: 23)
-                    .background(Circle().fill(Color(white: 0.14)))
-            }
-            .buttonStyle(.plain).accessibilityLabel("Watch-only search")
+        menuTransitionTask?.cancel()
+        menuTransitionTask = Task {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            action()
         }
-        .padding(.horizontal, 7).padding(.top, 2)
     }
 
-    private func toastPill(_ text: String, isError: Bool) -> some View {
-        Button { store.dismissToast() } label: {
-            HStack(spacing: 5) {
-                Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                    .font(.system(size: 9.5, weight: .bold)).foregroundStyle(isError ? WatchPalette.nsfwRed : accent)
-                Text(text).font(.system(size: 9.5, weight: .medium)).foregroundStyle(.white)
-                    .lineLimit(2).multilineTextAlignment(.leading)
-            }
-            .padding(.horizontal, 9).padding(.vertical, 4.5)
-            .background(
-                Capsule()
-                    .fill(isError ? Color(red: 0.35, green: 0.08, blue: 0.08).opacity(0.95) : Color(white: 0.14).opacity(0.95))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
-            )
-        }
-        .buttonStyle(.plain).padding(.horizontal, 8)
+    private func openLiveURL(_ raw: String) {
+        didAutoLaunchWeb = true
+        guard let url = URL(string: raw) else { return }
+        webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
     }
 
-    // MARK: - Feed Content
+    private func openChannelLive(_ channel: FeedChannel) {
+        didAutoLaunchWeb = true
+        store.activeChannel = channel
+        guard let url = channel.webURL ?? URL(string: AppBrand.primaryWebURLString) else { return }
+        webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+    }
+
+    // MARK: - Inline Feedback Banner (Never Overlaps System Clock)
 
     @ViewBuilder
-    private var feedContent: some View {
-        let items = store.visiblePosts
-        if items.isEmpty {
-            emptyState
-        } else if store.settings.viewStyle == .bigCard {
-            TabView(selection: $activeIndex) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, post in
-                    postCard(post, isActive: idx == activeIndex).tag(idx)
-                }
-                if store.hasMorePages { loadMoreButton(fullPage: true).tag(items.count) }
+    private var statusBannerSection: some View {
+        if let err = webLauncher.lastError {
+            bannerRow(symbol: "exclamationmark.triangle.fill", tint: WatchPalette.nsfwRed, text: err, bg: Color(red: 0.34, green: 0.08, blue: 0.08), showClose: true) {
+                webLauncher.clearError()
             }
-            .tabViewStyle(.verticalPage)
-        } else {
-            ScrollView {
-                LazyVStack(spacing: 8) {
-                    let activeCompactID = visibleCompactIDs.first ?? items.first?.id
-                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, post in
-                        postCard(post, isActive: post.id == activeCompactID)
-                            .onAppear {
-                                if !visibleCompactIDs.contains(post.id) { visibleCompactIDs.append(post.id) }
-                                store.prefetchMedia(around: idx)
-                                if store.hasMorePages && idx >= items.count - 2 { Task { await store.loadMoreIfNeeded() } }
-                            }
-                            .onDisappear { visibleCompactIDs.removeAll { $0 == post.id } }
+        } else if let toast = store.toastMessage {
+            bannerRow(
+                symbol: store.toastIsError ? "exclamationmark.triangle.fill" : "info.circle.fill",
+                tint: store.toastIsError ? WatchPalette.nsfwRed : accent,
+                text: toast,
+                bg: store.toastIsError ? Color(red: 0.34, green: 0.08, blue: 0.08) : WatchPalette.surface,
+                showClose: false
+            ) { store.dismissToast() }
+        }
+    }
+
+    private func bannerRow(symbol: String, tint: Color, text: String, bg: Color, showClose: Bool, action: @escaping () -> Void) -> some View {
+        Section {
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    Image(systemName: symbol).font(.system(size: 11, weight: .bold)).foregroundStyle(tint)
+                    Text(text).font(.caption2).foregroundStyle(Color.white).lineLimit(2).multilineTextAlignment(.leading)
+                    Spacer(minLength: 2)
+                    if showClose { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.secondary) }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(bg))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+            .listRowBackground(Color.clear)
+        }
+    }
+
+    // MARK: - Default Mode: Real Signed-In Launcher
+
+    private var liveLauncherList: some View {
+        List {
+            statusBannerSection
+
+            Section {
+                Button { openChannelLive(store.activeChannel) } label: {
+                    HStack(spacing: 8) {
+                        if webLauncher.isOpening { ProgressView().scaleEffect(0.75) }
+                        else { BrandMarkView(size: 16).colorMultiply(accentForeground) }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Open \(AppBrand.platformName)")
+                                .font(.footnote.weight(.bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Text(store.activeChannel.title == "Home" ? "Live signed-in session" : store.activeChannel.title)
+                                .font(.system(size: 9.5))
+                                .opacity(0.85)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        Spacer(minLength: 2)
+                        Image(systemName: "arrow.up.right").font(.system(size: 10.5, weight: .bold))
                     }
-                    if store.hasMorePages { loadMoreButton(fullPage: false).padding(.vertical, 6) }
-                }
-                .padding(.horizontal, 4).padding(.bottom, 12)
-            }
-        }
-    }
-
-    private func postCard(_ post: SocialPost, isActive: Bool) -> some View {
-        PostCardView(
-            post: post, isActive: isActive, isRead: store.isRead(post.id), isQueued: store.isQueued(post.id),
-            settings: store.settings, onLike: { store.toggleLike(postID: post.id) },
-            onDownvote: { store.toggleDownvote(postID: post.id) }, onRepost: { store.toggleRepost(postID: post.id) },
-            onBookmark: { store.toggleBookmark(postID: post.id) }, onQueue: { store.toggleQueue(postID: post.id) },
-            onOpenDetail: { selectedPostID = post.id },
-            onOpenPhoto: { zoomGallery = PhotoGalleryItem(urls: $0, initialIndex: $1, caption: $2) }
-        )
-    }
-
-    @ViewBuilder
-    private func loadMoreButton(fullPage: Bool) -> some View {
-        VStack(spacing: 8) {
-            if store.isLoadingMore {
-                ProgressView()
-                if fullPage { Text("Loading more...").font(.caption2).foregroundStyle(.secondary) }
-            } else {
-                Button { Task { await store.loadMoreIfNeeded() } } label: {
-                    Label(fullPage ? "Load More Posts" : "Load More", systemImage: "arrow.down.circle.fill")
-                        .font((fullPage ? Font.footnote : Font.caption).weight(.semibold))
-                }
-                .tint(accent)
-            }
-        }
-    }
-
-    private var emptyState: some View {
-        let caughtUp = store.settings.hideReadPosts && !store.posts.isEmpty
-        return VStack(spacing: 8) {
-            Image(systemName: caughtUp ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle")
-                .font(.system(size: caughtUp ? 28 : 24, weight: .semibold)).foregroundStyle(caughtUp ? accent : .secondary)
-            Text(caughtUp ? "All Caught Up" : "No matching posts").font(.footnote.weight(.bold)).foregroundStyle(.white)
-            if caughtUp { Text("\(store.postsReadToday) read today").font(.system(size: 10.5)).foregroundStyle(.secondary) }
-
-            VStack(spacing: 6) {
-                Button {
-                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                    if !caughtUp { store.settings.mediaOnly = false; store.settings.hideReposts = false; store.settings.mutedKeywords = [] }
-                    store.settings.hideReadPosts = false
-                    store.persistAndSync(immediate: true)
-                } label: {
-                    Text(caughtUp ? "Show Read Posts" : "Reset Filters").font(.caption.weight(.semibold))
-                        .foregroundStyle(accentForeground).frame(maxWidth: .infinity).padding(.vertical, 6)
-                        .background(Capsule().fill(accent))
+                    .foregroundStyle(accentForeground)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(accent))
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                .listRowBackground(Color.clear)
 
-                if caughtUp {
-                    Button { WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); Task { await store.refreshFeed() } } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise").font(.caption.weight(.medium)).foregroundStyle(.white)
-                            .frame(maxWidth: .infinity).padding(.vertical, 5).background(Capsule().fill(Color(white: 0.15)))
+                HStack(spacing: 6) {
+                    quickActionTile("magnifyingglass", title: "Search") {
+                        didAutoLaunchWeb = true
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        showingSearch = true
+                    }
+                    quickActionTile("person.badge.key.fill", title: "Sign In") {
+                        openLiveURL(AppBrand.loginWebURLString)
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
+            Section("Pinned Feeds") {
+                ForEach(store.channels) { ch in
+                    Button { openChannelLive(ch) } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: ch.symbolName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(ch.id == store.activeChannel.id ? accent : Color.white.opacity(0.85))
+                                .frame(width: 18)
+                            Text(ch.title)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(Color.white)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Spacer(minLength: 2)
+                            Image(systemName: ch.id == store.activeChannel.id ? "checkmark" : "arrow.up.right")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(ch.id == store.activeChannel.id ? accent : Color.secondary)
+                        }
+                    }
+                }
+                .onDelete { store.deleteChannels(at: $0) }
+
+                Button {
+                    didAutoLaunchWeb = true
+                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                    showingAddFeed = true
+                } label: {
+                    Label("Pin Feed", systemImage: "plus.circle.fill").font(.footnote.weight(.medium)).foregroundStyle(accent)
+                }
+            }
+
+            if !store.queuedPosts.isEmpty {
+                Section("Watch Queue (\(store.queuedPosts.count))") {
+                    ForEach(store.queuedPosts.prefix(5)) { item in
+                        Button { openQueuedOrSavedItem(item) } label: {
+                            WatchPostSummaryRow(post: item, accent: accent, showTime: false)
+                        }
+                    }
+                    if store.queuedPosts.count > 5 {
+                        Button {
+                            didAutoLaunchWeb = true
+                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                            collectionsInitialTab = .queue
+                            showingCollections = true
+                        } label: {
+                            Label("View All Queued", systemImage: "clock.fill").font(.caption.weight(.medium)).foregroundStyle(accent)
+                        }
+                    }
+                }
+            }
+
+            Section("Compose") {
+                Button { openLiveURL(AppBrand.composeBlankURLString) } label: {
+                    Label("New Post", systemImage: "square.and.pencil").font(.footnote.weight(.medium))
+                }
+            }
+
+            Section("Account & Settings") {
+                Button {
+                    didAutoLaunchWeb = true
+                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                    showingAccounts = true
+                } label: {
+                    HStack(spacing: 8) {
+                        WatchAvatar(text: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 22)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(store.activeAccount.label).font(.footnote.weight(.semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.85)
+                            Text(store.activeAccount.displaySubtitle).font(.system(size: 9.5)).foregroundStyle(Color.secondary).lineLimit(1).minimumScaleFactor(0.85)
+                        }
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Color.secondary)
+                    }
+                }
+
+                if !store.savedPosts.isEmpty || !store.queuedPosts.isEmpty {
+                    Button {
+                        didAutoLaunchWeb = true
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        collectionsInitialTab = store.queuedPosts.isEmpty ? .saved : .queue
+                        showingCollections = true
+                    } label: {
+                        HStack {
+                            Label("Saved & Queue", systemImage: "bookmark.fill").font(.footnote.weight(.medium))
+                            Spacer()
+                            Text("\(store.savedPosts.count + store.queuedPosts.count)").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+
+                Button {
+                    didAutoLaunchWeb = true
+                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                    showingMenu = true
+                } label: {
+                    Label("Settings & Themes", systemImage: "slider.horizontal.3").font(.footnote.weight(.medium))
+                }
+            }
+        }
+    }
+
+    private func quickActionTile(_ symbol: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 14, weight: .semibold)).foregroundStyle(accent)
+                Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(WatchPalette.surface))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func openQueuedOrSavedItem(_ post: SocialPost) {
+        didAutoLaunchWeb = true
+        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+        if post.isWebOnlyItem, let url = post.webURL {
+            webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+        } else {
+            selectedPostID = post.id
+        }
+    }
+
+    // MARK: - Optional Native Feed Mode
+
+    private var nativeFeedList: some View {
+        let items = store.visiblePosts
+        let currentActiveID = activePostID
+        return List {
+            Section {
+                HStack(spacing: 5) {
+                    headerActionButton(symbol: "safari", title: "Live Web", fg: accentForeground, bg: accent, loading: false) {
+                        openChannelLive(store.activeChannel)
+                    }
+                    headerActionButton(symbol: "arrow.clockwise", title: "Refresh", fg: Color.white, bg: WatchPalette.surface, loading: store.isLoading) {
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        Task { await store.refreshFeed() }
+                    }
+                    .disabled(store.isLoading)
+                }
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
+            statusBannerSection
+
+            if items.isEmpty {
+                nativeEmptySection
+            } else {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, post in
+                    PostCardView(
+                        post: post,
+                        isActive: post.id == currentActiveID,
+                        isRead: store.isRead(post.id),
+                        isQueued: store.isQueued(post.id),
+                        settings: store.settings,
+                        onLike: { store.toggleLike(postID: post.id) },
+                        onDownvote: { store.toggleDownvote(postID: post.id) },
+                        onRepost: { store.toggleRepost(postID: post.id) },
+                        onBookmark: { store.toggleBookmark(postID: post.id) },
+                        onQueue: { store.toggleQueue(postID: post.id) },
+                        onOpenDetail: { selectedPostID = post.id },
+                        onOpenPhoto: { zoomGallery = PhotoGalleryItem(urls: $0, initialIndex: $1, caption: $2) }
+                    )
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    .onAppear {
+                        visiblePostIDs.insert(post.id)
+                        store.prefetchMedia(around: idx)
+                        if store.hasMorePages && idx >= items.count - 2 {
+                            Task { await store.loadMoreIfNeeded() }
+                        }
+                    }
+                    .onDisappear { visiblePostIDs.remove(post.id) }
+                }
+
+                if store.hasMorePages {
+                    Section {
+                        if store.isLoadingMore {
+                            HStack { Spacer(); ProgressView(); Spacer() }.listRowBackground(Color.clear)
+                        } else {
+                            Button { Task { await store.loadMoreIfNeeded() } } label: {
+                                Label("Load More Posts", systemImage: "arrow.down.circle.fill")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(accent)
+                                    .frame(maxWidth: .infinity, minHeight: 38)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Button {
+                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                    showingMenu = true
+                } label: {
+                    Label("Settings & Feeds", systemImage: "slider.horizontal.3").font(.footnote.weight(.medium))
+                }
+            }
+        }
+    }
+
+    private func headerActionButton(symbol: String, title: String, fg: Color, bg: Color, loading: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if loading { ProgressView().scaleEffect(0.6) }
+                else { Image(systemName: symbol).font(.system(size: 11, weight: .bold)) }
+                Text(title).font(.system(size: 10.5, weight: .bold)).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .foregroundStyle(fg)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(bg))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var nativeEmptySection: some View {
+        let caughtUp = store.settings.hideReadPosts && !store.posts.isEmpty
+        return Section {
+            VStack(spacing: 8) {
+                if store.isLoading {
+                    ProgressView()
+                    Text("Loading feed...").font(.caption).foregroundStyle(Color.secondary)
+                } else {
+                    Image(systemName: caughtUp ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(caughtUp ? accent : Color.secondary)
+                    Text(caughtUp ? "All Caught Up" : "No Matching Posts").font(.footnote.weight(.bold)).foregroundStyle(Color.white)
+                    if caughtUp {
+                        Text("\(store.postsReadToday) read today").font(.caption2).foregroundStyle(Color.secondary)
+                    }
+                    Button {
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        if !caughtUp {
+                            store.settings.mediaOnly = false
+                            store.settings.hideReposts = false
+                            store.settings.mutedKeywords = []
+                        }
+                        store.settings.hideReadPosts = false
+                        store.persistAndSync(immediate: true)
+                    } label: {
+                        Text(caughtUp ? "Show Read Posts" : "Reset Filters")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentForeground)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .background(Capsule().fill(accent))
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .listRowBackground(Color.clear)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-// MARK: - Calm, Scannable Watch Menu
+// MARK: - Settings, Feeds & Accent Sheet
 
 private struct WatchMenuSheet: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var webLauncher: WatchWebLauncher
     @Environment(\.dismiss) private var dismiss
 
-    let canJumpToTop: Bool
-    let onOpenCompose, onOpenAccounts, onOpenSearch, onJumpToTop: () -> Void
+    let onOpenCompose, onOpenAccounts, onOpenSearch, onOpenAddFeed: () -> Void
     let onOpenCollections: (WatchCollectionTab) -> Void
-    @State private var newChannelText = ""
 
     private var accent: Color { store.settings.resolvedAccent }
     private var accentForeground: Color { store.settings.resolvedAccentForeground }
@@ -260,51 +486,39 @@ private struct WatchMenuSheet: View {
         NavigationStack {
             List {
                 Section {
-                    VStack(spacing: 6) {
-                        HStack(spacing: 6) {
-                            heroTile("safari", title: "Live Web", fill: accent, fg: accentForeground) {
-                                if let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
-                                    dismiss()
-                                    webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
-                                }
-                            }
-                            heroTile("square.and.pencil", title: "Compose", fill: WatchPalette.surface, fg: .white) {
-                                WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); onOpenCompose()
+                    HStack(spacing: 6) {
+                        menuTile("safari", title: "Live Web", fill: accent, fg: accentForeground) {
+                            if let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
+                                dismiss()
+                                webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
                             }
                         }
-                        HStack(spacing: 6) {
-                            deckPill("bookmark.fill", title: "Saved", count: store.savedPosts.count) {
-                                WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); onOpenCollections(.saved)
-                            }
-                            deckPill("clock.fill", title: "Queue", count: store.queuedPosts.count) {
-                                WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); onOpenCollections(.queue)
-                            }
-                        }
-                        HStack(spacing: 6) {
-                            Text("\(store.postsReadToday) read today").font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(.secondary).monospacedDigit()
-                            Spacer(minLength: 2)
-                            if canJumpToTop {
-                                miniIcon("arrow.up.to.line", label: "Jump to top") {
-                                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); onJumpToTop()
-                                }
-                            }
-                            miniIcon("arrow.clockwise", label: "Refresh feed") {
-                                WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled); dismiss()
-                                Task { await store.refreshFeed() }
-                            }
-                        }
-                        .padding(.horizontal, 4)
+                        menuTile("square.and.pencil", title: "Compose", fill: WatchPalette.surface, fg: Color.white, action: onOpenCompose)
                     }
-                    .listRowInsets(EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 2))
+                    .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                    .listRowBackground(Color.clear)
+
+                    HStack(spacing: 6) {
+                        countTile("bookmark.fill", title: "Saved", count: store.savedPosts.count) { onOpenCollections(.saved) }
+                        countTile("clock.fill", title: "Queue", count: store.queuedPosts.count) { onOpenCollections(.queue) }
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
                     .listRowBackground(Color.clear)
                 }
 
-                Section("Feeds") {
+                Section("Pinned Feeds") {
                     ForEach(store.channels) { ch in
-                        Button { dismiss(); Task { await store.refreshFeed(channel: ch) } } label: {
+                        Button {
+                            store.activeChannel = ch
+                            dismiss()
+                            if store.settings.hasLiveNativeSource {
+                                Task { await store.refreshFeed(channel: ch) }
+                            } else if let url = ch.webURL ?? URL(string: AppBrand.primaryWebURLString) {
+                                webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+                            }
+                        } label: {
                             HStack {
-                                Label(ch.title, systemImage: ch.symbolName).font(.footnote.weight(.medium))
+                                Label(ch.title, systemImage: ch.symbolName).font(.footnote.weight(.medium)).lineLimit(1)
                                 Spacer()
                                 if ch.id == store.activeChannel.id {
                                     Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(accent)
@@ -312,121 +526,178 @@ private struct WatchMenuSheet: View {
                             }
                         }
                     }
-                    HStack {
-                        TextField(AppBrand.inputPlaceholder, text: $newChannelText)
-                            .font(.caption).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Button {
-                            if let parsed = AppBrand.parseChannelInput(newChannelText) {
-                                store.addChannel(parsed); newChannelText = ""; dismiss()
-                                Task { await store.refreshFeed(channel: parsed) }
-                            }
-                        } label: { Image(systemName: "plus.circle.fill").foregroundStyle(accent) }
-                        .buttonStyle(.plain)
-                        .disabled(newChannelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityLabel("Add feed")
+                    Button(action: onOpenAddFeed) {
+                        Label("Pin Feed", systemImage: "plus.circle.fill").font(.footnote.weight(.medium)).foregroundStyle(accent)
                     }
                 }
 
                 Section("Accent · \(store.settings.accentPreset.label)") {
-                    HStack(spacing: 0) {
-                        ForEach(AppAccentPreset.allCases) { preset in
-                            let selected = store.settings.accentPreset == preset
-                            Button {
-                                WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                                store.settings.accentPreset = preset
-                            } label: {
-                                ZStack {
-                                    Circle().fill(preset.color).frame(width: 17, height: 17)
-                                    if selected { Circle().strokeBorder(.white, lineWidth: 1.5).frame(width: 22, height: 22) }
-                                }
-                                .frame(maxWidth: .infinity, minHeight: 26)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("\(preset.label) accent")
-                            .accessibilityAddTraits(selected ? .isSelected : .isButton)
+                    WatchSwatchGrid(
+                        items: Array(AppAccentPreset.allCases),
+                        color: { $0.color },
+                        isSelected: { store.settings.accentPreset == $0 },
+                        label: { "\($0.label) accent" },
+                        onSelect: { preset in
+                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                            store.settings.accentPreset = preset
                         }
-                    }
-                    .listRowInsets(EdgeInsets(top: 4, leading: 2, bottom: 4, trailing: 2))
-                    .listRowBackground(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(WatchPalette.surfaceSoft))
+                    )
                 }
 
-                Section("Display & Playback") {
-                    Picker("Layout", selection: $store.settings.viewStyle) { ForEach(FeedViewStyle.allCases) { Text($0.label).tag($0) } }.font(.footnote)
-                    Picker("Text Size", selection: $store.settings.textSize) { ForEach(FeedTextSize.allCases) { Text($0.label).tag($0) } }.font(.footnote)
+                Section("Session") {
+                    Toggle("Auto-Open Live Web", isOn: Binding(
+                        get: { store.settings.launchMode == .liveWeb },
+                        set: { store.settings.launchMode = $0 ? .liveWeb : .nativeCards }
+                    )).font(.footnote)
+                    Toggle("Stay Signed In", isOn: $store.settings.staySignedInWeb).font(.footnote)
+                    Toggle("Haptics", isOn: $store.settings.hapticsEnabled).font(.footnote)
+                }
+
+                Section("Feed & Playback") {
+                    Picker("Text Size", selection: $store.settings.textSize) {
+                        ForEach(FeedTextSize.allCases) { Text($0.label).tag($0) }
+                    }.font(.footnote)
                     if AppBrand.platformName == "Reddit" {
-                        Picker("Sort By", selection: $store.settings.sortOrder) { ForEach(FeedSortOrder.allCases) { Text($0.label).tag($0) } }
-                            .font(.footnote)
-                            .onChange(of: store.settings.sortOrder) { _, _ in if store.settings.hasLiveNativeSource { Task { await store.refreshFeed() } } }
+                        Picker("Sort By", selection: $store.settings.sortOrder) {
+                            ForEach(FeedSortOrder.allCases) { Text($0.label).tag($0) }
+                        }
+                        .font(.footnote)
+                        .onChange(of: store.settings.sortOrder) { _, _ in
+                            if store.settings.hasLiveNativeSource { Task { await store.refreshFeed() } }
+                        }
                     }
+                    Picker("Media Quality", selection: $store.settings.mediaQuality) {
+                        ForEach(MediaQualityMode.allCases) { Text($0.label).tag($0) }
+                    }.font(.footnote)
                     Toggle("Auto-Play Video", isOn: $store.settings.autoPlayVideos).font(.footnote)
                     Toggle("Muted Start", isOn: $store.settings.mutedByDefault).font(.footnote)
                     Toggle("Hide Read", isOn: $store.settings.hideReadPosts).font(.footnote)
                     Toggle("Blur NSFW/Spoiler", isOn: $store.settings.blurSensitiveMedia).font(.footnote)
                     Toggle("Media Only", isOn: $store.settings.mediaOnly).font(.footnote)
-                    if AppBrand.platformName == "X" { Toggle("Hide Reposts", isOn: $store.settings.hideReposts).font(.footnote) }
-                    Toggle("Haptics", isOn: $store.settings.hapticsEnabled).font(.footnote)
+                    if AppBrand.platformName == "X" {
+                        Toggle("Hide Reposts", isOn: $store.settings.hideReposts).font(.footnote)
+                    }
                 }
 
-                Section("More") {
+                Section("Account & Tools") {
                     Button(action: onOpenAccounts) {
                         HStack(spacing: 7) {
                             WatchAvatar(text: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 18)
-                            Text(store.activeAccount.label).font(.footnote.weight(.medium))
+                            Text(store.activeAccount.label).font(.footnote.weight(.medium)).lineLimit(1)
                             Spacer()
-                            Text("Switch").font(.caption2).foregroundStyle(.secondary)
+                            Text("Switch").font(.caption2).foregroundStyle(Color.secondary)
                         }
                     }
-                    Button(action: onOpenSearch) { Label("Watch Search", systemImage: "magnifyingglass").font(.footnote) }
-                    Picker("Launch Mode", selection: $store.settings.launchMode) { ForEach(WatchLaunchMode.allCases) { Text($0.label).tag($0) } }.font(.footnote)
-                    Picker("Media Quality", selection: $store.settings.mediaQuality) { ForEach(MediaQualityMode.allCases) { Text($0.label).tag($0) } }.font(.footnote)
-                    Button { store.markAllRead(); WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled) } label: {
-                        Label(store.unreadCount > 0 ? "Mark All Read (\(store.unreadCount))" : "Mark All Read", systemImage: "checkmark.circle").font(.caption)
+                    Button(action: onOpenSearch) {
+                        Label("Watch Search", systemImage: "magnifyingglass").font(.footnote)
                     }
-                    Button { store.clearReadHistory(); WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled) } label: {
-                        Label("Clear Read History", systemImage: "arrow.counterclockwise").font(.caption).foregroundStyle(.secondary)
+                    if store.settings.hasLiveNativeSource {
+                        Button {
+                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                            dismiss()
+                            Task { await store.refreshFeed() }
+                        } label: {
+                            Label("Refresh Feed", systemImage: "arrow.clockwise").font(.caption)
+                        }
+                        Button {
+                            store.markAllRead()
+                            WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
+                        } label: {
+                            Label(store.unreadCount > 0 ? "Mark All Read (\(store.unreadCount))" : "Mark All Read", systemImage: "checkmark.circle").font(.caption)
+                        }
                     }
-                    Button { store.clearMediaAndFeedCache(); WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled) } label: {
-                        Label("Clear Cache (\(WatchImageCache.shared.formattedDiskUsage()))", systemImage: "trash").font(.caption).foregroundStyle(.secondary)
+                    if !store.readPostIDs.isEmpty {
+                        Button {
+                            store.clearReadHistory()
+                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        } label: {
+                            Label("Clear Read History", systemImage: "arrow.counterclockwise").font(.caption).foregroundStyle(Color.secondary)
+                        }
+                    }
+                    Button {
+                        store.clearMediaAndFeedCache()
+                        WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
+                    } label: {
+                        Label("Clear Cache (\(WatchImageCache.shared.formattedDiskUsage()))", systemImage: "trash").font(.caption).foregroundStyle(Color.secondary)
                     }
                 }
             }
-            .navigationTitle(AppBrand.appName)
+            .navigationTitle("Settings")
             .onChange(of: store.settings) { _, _ in store.persistAndSync(immediate: false) }
         }
     }
 
-    private func heroTile(_ symbol: String, title: String, fill: Color, fg: Color, action: @escaping () -> Void) -> some View {
+    private func menuTile(_ symbol: String, title: String, fill: Color, fg: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 3) {
                 Image(systemName: symbol).font(.system(size: 13, weight: .bold))
-                Text(title).font(.system(size: 10, weight: .bold)).lineLimit(1)
+                Text(title).font(.system(size: 10.5, weight: .bold)).lineLimit(1).minimumScaleFactor(0.85)
             }
-            .foregroundStyle(fg).frame(maxWidth: .infinity).padding(.vertical, 9)
+            .foregroundStyle(fg)
+            .frame(maxWidth: .infinity, minHeight: 46)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(fill))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
     }
 
-    private func deckPill(_ symbol: String, title: String, count: Int, action: @escaping () -> Void) -> some View {
+    private func countTile(_ symbol: String, title: String, count: Int, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(accent)
-                Text(title).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(accent)
+                Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 1)
-                Text("\(count)").font(.system(size: 10, weight: .bold)).monospacedDigit().foregroundStyle(.secondary)
+                Text("\(count)").font(.system(size: 10, weight: .bold)).monospacedDigit().foregroundStyle(Color.secondary)
             }
-            .padding(.horizontal, 8).padding(.vertical, 7)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 38)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(WatchPalette.surfaceSoft))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func miniIcon(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 9.5, weight: .bold)).foregroundStyle(.white.opacity(0.85))
-                .frame(width: 22, height: 22).background(Circle().fill(WatchPalette.surface))
+// MARK: - Pin Feed Sheet
+
+private struct PinFeedWatchSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var webLauncher: WatchWebLauncher
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var input = ""
+    private var parsedChannel: FeedChannel? { AppBrand.parseChannelInput(input) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(AppBrand.inputPlaceholder, text: $input)
+                        .font(.footnote)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } footer: { Text(AppBrand.inputHint) }
+
+                WatchPrimaryListButton(
+                    title: store.settings.hasLiveNativeSource ? "Pin & Load" : "Pin & Open Live",
+                    enabled: parsedChannel != nil,
+                    accent: store.settings.resolvedAccent,
+                    accentForeground: store.settings.resolvedAccentForeground
+                ) {
+                    guard let channel = parsedChannel else { return }
+                    store.addChannel(channel)
+                    store.activeChannel = channel
+                    WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
+                    dismiss()
+                    if store.settings.hasLiveNativeSource {
+                        Task { await store.refreshFeed(channel: channel) }
+                    } else if let url = channel.webURL {
+                        webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+                    }
+                }
+            }
+            .navigationTitle("Pin Feed")
         }
-        .buttonStyle(.plain).accessibilityLabel(label)
     }
 }
 
@@ -450,34 +721,38 @@ private struct QuickComposeWatchSheet: View {
                 if AppBrand.platformName == "Reddit" {
                     Section {
                         TextField("r/subreddit (optional)", text: $destination)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                     }
                 }
                 Section {
                     TextField("Dictate or type...", text: $draft)
                 } footer: {
                     HStack {
-                        Text("As \(store.activeAccount.label)")
+                        Text("As \(store.activeAccount.label)").lineLimit(1).minimumScaleFactor(0.85)
                         Spacer()
-                        Text("\(remaining)").monospacedDigit().foregroundStyle(remaining < 0 ? .red : .secondary)
+                        Text("\(remaining)").monospacedDigit().foregroundStyle(remaining < 0 ? Color.red : Color.secondary)
                     }
                 }
-                Button(isPosting ? "Posting..." : "Post Now") {
-                    Task {
-                        isPosting = true
-                        if store.settings.hasLiveNativeSource {
+                WatchPrimaryListButton(
+                    title: isPosting ? "Posting..." : (store.settings.hasLiveNativeSource ? "Post Now" : "Open Composer"),
+                    enabled: canSubmit,
+                    accent: store.settings.resolvedAccent,
+                    accentForeground: store.settings.resolvedAccentForeground
+                ) {
+                    if store.settings.hasLiveNativeSource {
+                        Task {
+                            isPosting = true
                             let ok = await store.submitNewPost(text: draft, destination: destination)
                             isPosting = false
                             WatchHaptic.play(ok ? .success : .failure, enabled: store.settings.hapticsEnabled)
                             if ok { dismiss() }
-                        } else if let url = AppBrand.composeWebURL(text: draft, destination: destination) {
-                            isPosting = false; dismiss()
-                            webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
                         }
+                    } else if let url = AppBrand.composeWebURL(text: draft, destination: destination) {
+                        dismiss()
+                        webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
                     }
                 }
-                .foregroundStyle(canSubmit ? store.settings.resolvedAccent : .secondary)
-                .tint(store.settings.resolvedAccent).disabled(!canSubmit)
             }
             .navigationTitle("New Post")
         }
