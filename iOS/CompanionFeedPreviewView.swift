@@ -1,6 +1,12 @@
 import SwiftUI
 import UIKit
 
+enum CompanionFeedSurface: String, CaseIterable {
+    case safari
+    case isolated
+    case cards
+}
+
 struct CompanionFeedPreviewView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject var webController: LiveWebController
@@ -8,20 +14,28 @@ struct CompanionFeedPreviewView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
 
-    @Binding var showNativeCards: Bool
+    @Binding var feedSurface: CompanionFeedSurface
     let sessionResetNonce: Int
+    var onOpenInSafari: (URL) -> Void
     var onOpenStudio: () -> Void = {}
     var onOpenAccounts: () -> Void = {}
     var onSwitchAccount: (UUID) -> Void = { _ in }
 
+    @State private var quickLinkInput = ""
+
     private var theme: AccentTheme { AccentTheme(preset: store.settings.accentPreset, scheme: colorScheme) }
-    private var isShowingCards: Bool { store.settings.hasLiveNativeSource && showNativeCards }
+    private var resolvedSurface: CompanionFeedSurface {
+        if feedSurface == .cards && !store.settings.hasLiveNativeSource { return .safari }
+        return feedSurface
+    }
+    private var isShowingSafariHub: Bool { resolvedSurface == .safari }
+    private var isShowingIsolated: Bool { resolvedSurface == .isolated }
+    private var isShowingCards: Bool { resolvedSurface == .cards }
 
     private var activeURL: URL? { webController.currentURL ?? store.activeChannel.webURL }
     private var activeURLString: String { activeURL?.absoluteString ?? AppBrand.primaryWebURLString }
     private var canCaptureCurrentPage: Bool {
-        guard let scheme = activeURL?.scheme?.lowercased() else { return false }
-        return scheme == "http" || scheme == "https"
+        SafariBrowserView.safeWebURL(from: activeURL) != nil
     }
 
     private var activePageTitle: String {
@@ -35,11 +49,6 @@ struct CompanionFeedPreviewView: View {
 
     private var isCurrentPageSaved: Bool {
         store.savedPosts.contains { $0.webURLString.caseInsensitiveCompare(activeURLString) == .orderedSame }
-    }
-
-    private var isOnLoginPage: Bool {
-        let path = (webController.currentURL?.path ?? "").lowercased()
-        return path.contains("/login") || path.contains("/i/flow/login") || path.contains("/signin")
     }
 
     private var initialWebURL: URL {
@@ -60,21 +69,31 @@ struct CompanionFeedPreviewView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                progressLine
-                channelStrip.background(Color(.systemBackground))
-                if !isShowingCards && !webController.isSignedIn && !isOnLoginPage {
-                    signInBanner
+                if isShowingIsolated {
+                    progressLine
                 }
-                Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
-                if isShowingCards { nativeCardsContent } else { liveWebContent }
+                if !isShowingSafariHub {
+                    channelStrip.background(Color(.systemBackground))
+                    if isShowingIsolated && !webController.isSignedIn {
+                        safariSignInBanner
+                    }
+                    Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
+                }
+
+                switch resolvedSurface {
+                case .safari:
+                    safariHubContent
+                case .isolated:
+                    liveWebContent
+                case .cards:
+                    nativeCardsContent
+                }
             }
-            .background(Color(.systemBackground))
+            .background(isShowingSafariHub ? Color(.systemGroupedBackground) : Color(.systemBackground))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { leadingToolbarControls }
-                if store.settings.hasLiveNativeSource {
-                    ToolbarItem(placement: .principal) { modeToggle }
-                }
+                ToolbarItem(placement: .principal) { modeToggle }
                 ToolbarItem(placement: .topBarTrailing) { trailingToolbarControls }
             }
             .sheet(item: popupBinding) { session in
@@ -82,17 +101,21 @@ struct CompanionFeedPreviewView: View {
                     webController.dismissPopup(session.webView)
                 }
             }
-            .onAppear { webController.checkAuthCookies() }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { webController.checkAuthCookies() }
+            .onAppear {
+                if isShowingIsolated { webController.checkAuthCookies() }
             }
-            .onChange(of: showNativeCards) { _, showing in
-                if showing && store.settings.hasLiveNativeSource && store.posts.isEmpty && !store.isLoading {
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active && isShowingIsolated { webController.checkAuthCookies() }
+            }
+            .onChange(of: feedSurface) { _, newSurface in
+                if newSurface == .cards && store.settings.hasLiveNativeSource && store.posts.isEmpty && !store.isLoading {
                     Task { await store.refreshFeed() }
+                } else if newSurface == .isolated {
+                    webController.checkAuthCookies()
                 }
             }
             .onChange(of: store.settings.hasLiveNativeSource) { _, hasSource in
-                if !hasSource && showNativeCards { showNativeCards = false }
+                if !hasSource && feedSurface == .cards { feedSurface = .safari }
             }
         }
     }
@@ -110,7 +133,8 @@ struct CompanionFeedPreviewView: View {
                 if let home = store.channels.first {
                     openChannel(home)
                 } else if let homeURL = URL(string: AppBrand.primaryWebURLString) {
-                    webController.load(homeURL)
+                    if isShowingIsolated { webController.load(homeURL) }
+                    else { onOpenInSafari(homeURL) }
                 }
             } label: {
                 ZStack {
@@ -124,10 +148,10 @@ struct CompanionFeedPreviewView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(AppBrand.appName) Home")
 
-            if !isShowingCards && webController.canGoBack {
+            if isShowingIsolated && webController.canGoBack {
                 toolbarIcon("chevron.left", width: 22, label: "Back") { webController.goBack() }
             }
-            if !isShowingCards {
+            if isShowingIsolated {
                 toolbarIcon("arrow.clockwise", width: 22, label: "Reload Page") { webController.reload() }
             }
         }
@@ -135,13 +159,19 @@ struct CompanionFeedPreviewView: View {
 
     private var modeToggle: some View {
         HStack(spacing: 2) {
-            modeChip("Live", active: !showNativeCards) {
+            modeChip("Safari", active: isShowingSafariHub) {
                 haptic()
-                withAnimation(.easeInOut(duration: 0.18)) { showNativeCards = false }
+                withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .safari }
             }
-            modeChip("Cards", active: showNativeCards) {
+            modeChip("Isolated", active: isShowingIsolated) {
                 haptic()
-                withAnimation(.easeInOut(duration: 0.18)) { showNativeCards = true }
+                withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .isolated }
+            }
+            if store.settings.hasLiveNativeSource {
+                modeChip("Cards", active: isShowingCards) {
+                    haptic()
+                    withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .cards }
+                }
             }
         }
         .padding(2)
@@ -163,7 +193,7 @@ struct CompanionFeedPreviewView: View {
 
     private var trailingToolbarControls: some View {
         HStack(spacing: 5) {
-            if !isShowingCards {
+            if isShowingIsolated {
                 toolbarIcon(
                     isCurrentPageQueued ? "clock.badge.checkmark.fill" : "applewatch.and.arrow.forward",
                     width: 24,
@@ -228,9 +258,9 @@ struct CompanionFeedPreviewView: View {
             Divider()
             Button {
                 haptic()
-                openLoginPage()
+                openLoginInSafari()
             } label: {
-                Label("Sign In to \(AppBrand.platformName)", systemImage: "person.crop.circle.badge.checkmark")
+                Label("Sign In (In-App Safari)", systemImage: "safari.fill")
             }
             Button(action: onOpenAccounts) {
                 Label("Manage Accounts", systemImage: "person.2.circle")
@@ -275,10 +305,264 @@ struct CompanionFeedPreviewView: View {
             .background(Capsule().fill(Color(.secondarySystemGroupedBackground)))
             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
         }
-        .accessibilityLabel(webController.isSignedIn ? "\(store.activeAccount.label), signed in" : "Account menu, \(store.activeAccount.label)")
+        .accessibilityLabel("Account menu, \(store.activeAccount.label)")
     }
 
-    // MARK: - Progress Line, Pinned Strip & Sign-In Prompt
+    // MARK: - Default Surface: Apple In-App Safari Hub (Full Google, Apple, Passkey & Password Sign-In)
+
+    private var safariHubContent: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                heroLaunchCard
+                pinnedFeedsCard
+                watchQueueLinkCard
+                watchSyncCard
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+        .background(Color(.systemGroupedBackground))
+    }
+
+    private var heroLaunchCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(AppBrand.platformName == "X" ? Color.black : AppBrand.accentColor)
+                        .frame(width: 46, height: 46)
+                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
+                    BrandMarkView(size: 24)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(AppBrand.appName).font(.title3.weight(.bold))
+                        TagPill(text: "Safari Sign-In", systemImage: "checkmark.shield.fill", tint: .green)
+                    }
+                    Text("Signed in via Apple In-App Safari")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Text("Sign in to your real \(AppBrand.platformName) account with Google, Apple, Passkeys, iCloud Keychain, or password — no embedded WebView blocks.")
+                .font(.subheadline)
+                .foregroundStyle(Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(spacing: 10) {
+                Button {
+                    haptic(.medium)
+                    if let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
+                        onOpenInSafari(url)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "safari.fill").font(.subheadline.weight(.semibold))
+                        Text("Open \(store.activeChannel.title)").font(.subheadline.weight(.bold))
+                        Spacer()
+                        Image(systemName: "arrow.up.right").font(.caption.weight(.bold))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(theme.pillFill))
+                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(theme.pillBorder, lineWidth: 0.75))
+                    .foregroundStyle(theme.pillForeground)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    haptic()
+                    openLoginInSafari()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "person.crop.circle.badge.checkmark").font(.subheadline.weight(.semibold))
+                        Text("Sign In to \(AppBrand.platformName)").font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Image(systemName: "arrow.up.right").font(.caption.weight(.semibold)).foregroundStyle(Color.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color(.tertiarySystemFill)))
+                    .foregroundStyle(Color.primary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .cardSurface(cornerRadius: 18)
+    }
+
+    private var pinnedFeedsCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(AppBrand.platformName == "Reddit" ? "Pinned Subreddits" : "Pinned X Feeds")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    haptic()
+                    onOpenStudio()
+                } label: {
+                    Text("Manage")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.tint)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            ForEach(Array(store.channels.enumerated()), id: \.element.id) { idx, channel in
+                if idx > 0 {
+                    Divider().padding(.leading, 48)
+                }
+                Button {
+                    haptic()
+                    store.activeChannel = channel
+                    if let url = channel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
+                        onOpenInSafari(url)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: channel.symbolName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(channel.id == store.activeChannel.id ? theme.tint : Color.secondary)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(channel.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(1)
+                            Text(channel.webURLString)
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.secondary.opacity(0.75))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.bottom, 4)
+        .cardSurface(cornerRadius: 18)
+    }
+
+    private var watchQueueLinkCard: some View {
+        let hasText = !quickLinkInput.trimmed.isEmpty
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "applewatch.and.arrow.forward")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.tint)
+                Text("Send Link to Apple Watch")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if !store.queuedPosts.isEmpty {
+                    TagPill(text: "\(store.queuedPosts.count) queued", tint: theme.tint)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("Paste \(AppBrand.platformName) post URL...", text: $quickLinkInput)
+                    .font(.subheadline)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.send)
+                    .onSubmit { sendQuickLink(toQueue: true) }
+                if hasText {
+                    Button { quickLinkInput = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color(.tertiarySystemFill)))
+
+            HStack(spacing: 8) {
+                Button {
+                    haptic(.medium)
+                    sendQuickLink(toQueue: true)
+                } label: {
+                    Label(hasText ? "Send to Watch" : "Paste & Send to Watch", systemImage: "applewatch")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(theme.pillFill))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.pillBorder, lineWidth: 0.7))
+                        .foregroundStyle(theme.pillForeground)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    haptic()
+                    sendQuickLink(toQueue: false)
+                } label: {
+                    Label("Save", systemImage: "bookmark")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color(.tertiarySystemFill)))
+                        .foregroundStyle(Color.primary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .cardSurface(cornerRadius: 18)
+    }
+
+    private var watchSyncCard: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "applewatch")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(theme.tint)
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("Apple Watch Companion").font(.subheadline.weight(.semibold))
+                    TagPill(text: store.syncStatus, tint: store.syncStatus == "Synced" ? .green : theme.tint)
+                }
+                Text("On your Apple Watch, tap Open \(AppBrand.platformName) or Sign In to browse and stay signed in directly on your wrist.")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .cardSurface(cornerRadius: 16)
+    }
+
+    private func sendQuickLink(toQueue: Bool) {
+        let raw = quickLinkInput.trimmed.isEmpty ? (UIPasteboard.general.string?.trimmed ?? "") : quickLinkInput.trimmed
+        guard let url = SafariBrowserView.safeWebURL(from: URL(string: raw)) else {
+            store.showToast("Copy or paste a valid https:// link first", isError: true)
+            return
+        }
+        let pathLabel = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let title = pathLabel.isEmpty ? (url.host ?? AppBrand.platformName) : pathLabel
+        if toQueue {
+            store.queueWebPage(title: title, urlString: url.absoluteString)
+        } else {
+            store.saveWebPage(title: title, urlString: url.absoluteString)
+        }
+        quickLinkInput = ""
+    }
+
+    // MARK: - Progress Line, Pinned Strip & Isolated Sign-In Fallback Banner
 
     private var progressLine: some View {
         GeometryReader { proxy in
@@ -289,7 +573,7 @@ struct CompanionFeedPreviewView: View {
                 .animation(.easeOut(duration: 0.18), value: clamped)
         }
         .frame(height: 2)
-        .opacity(webController.isLoading && !isShowingCards ? 1 : 0)
+        .opacity(webController.isLoading && isShowingIsolated ? 1 : 0)
         .animation(.easeInOut(duration: 0.2), value: webController.isLoading)
     }
 
@@ -338,30 +622,32 @@ struct CompanionFeedPreviewView: View {
         }
     }
 
-    private var signInBanner: some View {
+    private var safariSignInBanner: some View {
         HStack(spacing: 8) {
-            Image(systemName: "person.crop.circle.badge.plus")
+            Image(systemName: "safari.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(theme.tint)
-            Text("Sign in to your real \(AppBrand.platformName) account")
+            Text("Google, Apple, or Passkey login? Use Safari.")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Color.secondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
             Button {
                 haptic()
-                openLoginPage()
+                if let url = SafariBrowserView.safeWebURL(from: webController.currentURL) ?? URL(string: AppBrand.loginWebURLString) {
+                    onOpenInSafari(url)
+                }
             } label: {
-                TagPill.accent("Sign In", theme: theme)
+                TagPill.accent("Open Safari", theme: theme)
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color(.secondarySystemGroupedBackground).opacity(0.75))
+        .background(Color(.secondarySystemGroupedBackground).opacity(0.85))
     }
 
-    // MARK: - Live Web Content
+    // MARK: - Optional Isolated WebView Content (Per-Account Cookie Store)
 
     private var liveWebContent: some View {
         ZStack {
@@ -380,8 +666,10 @@ struct CompanionFeedPreviewView: View {
                     Text("Unable to load \(AppBrand.platformName)").font(.headline)
                     Text(errorMessage).font(.caption).foregroundStyle(Color.secondary).multilineTextAlignment(.center).padding(.horizontal, 24)
                     HStack(spacing: 10) {
-                        Button("Home") {
-                            if let homeURL = URL(string: AppBrand.primaryWebURLString) { webController.load(homeURL) }
+                        Button("Open in Safari") {
+                            if let url = SafariBrowserView.safeWebURL(from: webController.currentURL) ?? URL(string: AppBrand.primaryWebURLString) {
+                                onOpenInSafari(url)
+                            }
                         }
                         .buttonStyle(.bordered)
                         Button("Retry") { webController.reload() }
@@ -466,11 +754,17 @@ struct CompanionFeedPreviewView: View {
             } else if store.settings.mediaOnly && !store.posts.isEmpty {
                 Text("No loaded posts contain photos or videos while Media Only is on.")
             } else {
-                Text("Pull down to refresh your connected feed or switch back to Live \(AppBrand.platformName).")
+                Text("Pull down to refresh your connected feed or open \(AppBrand.platformName) in Safari.")
             }
         } actions: {
             HStack(spacing: 10) {
-                Button("Open Live") { showNativeCards = false }.buttonStyle(.bordered)
+                Button("Open Safari") {
+                    feedSurface = .safari
+                    if let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
+                        onOpenInSafari(url)
+                    }
+                }
+                .buttonStyle(.bordered)
                 Button("Refresh") { Task { await store.refreshFeed() } }
                     .buttonStyle(.borderedProminent)
                     .foregroundStyle(theme.prominentForeground)
@@ -509,22 +803,28 @@ struct CompanionFeedPreviewView: View {
 
     private func openChannel(_ channel: FeedChannel) {
         store.activeChannel = channel
-        if isShowingCards {
+        switch resolvedSurface {
+        case .safari:
+            if let url = channel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
+                onOpenInSafari(url)
+            }
+        case .isolated:
+            if let url = channel.webURL {
+                webController.load(url)
+            }
+        case .cards:
             Task { await store.refreshFeed(channel: channel) }
-        } else if let url = channel.webURL {
-            webController.load(url)
         }
     }
 
-    private func openLoginPage() {
-        showNativeCards = false
+    private func openLoginInSafari() {
         if let loginURL = URL(string: AppBrand.loginWebURLString) {
-            webController.load(loginURL)
+            onOpenInSafari(loginURL)
         }
     }
 
     private func isChannelSelected(_ channel: FeedChannel) -> Bool {
-        if isShowingCards { return channel.id == store.activeChannel.id }
+        if !isShowingIsolated { return channel.id == store.activeChannel.id }
         guard let current = webController.currentURL, let target = channel.webURL else {
             return channel.id == store.activeChannel.id
         }

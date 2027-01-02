@@ -84,7 +84,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="latest"
-          NOTES="WristX v5.0.0 — 100% real signed-in X accounts with ZERO filler posts or fake accounts (**WristX.ipa**, free $0, BariStore & WatchBridge ready). Includes zero-URL-bar in-app WKWebView on iPhone with true per-account persistent cookie isolation (WKWebsiteDataStore per account), OAuth popup support, 1-tap Send-to-Watch Queue, strictly separate iPhone vs Watch searches, and a ground-up 42mm Apple Watch UI rebuild using native NavigationStack + List for smooth Digital Crown scrolling, zero system-clock overlap, and reliable 32-48pt tap targets."
+          NOTES="WristX v5.1.0 — Fixed real X account sign-in on iPhone by switching default sign-in & browsing to Apple In-App Safari (SFSafariViewController), enabling Continue with Google, Sign in with Apple (Face ID), Passkeys, iCloud Keychain AutoFill, and password login natively without embedded WebView rejections (**WristX.ipa**, free $0, BariStore 1-tap update ready). Adds 1-tap Paste & Send link to Apple Watch Queue, hardens optional Isolated WebView mode with JS dialogs, and preserves the 42mm Watch NavigationStack + List UI and strictly device-local searches."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "WristX Latest IPA" --notes "${NOTES}"
             gh release upload "${TAG}" build/WristX.ipa --clobber

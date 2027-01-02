@@ -117,7 +117,8 @@ struct CompanionContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var webController = LiveWebController()
     @State private var selectedTab: CompanionTab = .feed
-    @State private var showNativeCards = false
+    @State private var feedSurface: CompanionFeedSurface = .safari
+    @State private var safariDestination: SafariURLItem?
     @State private var sessionResetNonce = 0
 
     private var theme: AccentTheme { AccentTheme(preset: store.settings.accentPreset, scheme: colorScheme) }
@@ -127,8 +128,9 @@ struct CompanionContentView: View {
             TabView(selection: $selectedTab) {
                 CompanionFeedPreviewView(
                     webController: webController,
-                    showNativeCards: $showNativeCards,
+                    feedSurface: $feedSurface,
                     sessionResetNonce: sessionResetNonce,
+                    onOpenInSafari: openInSafari,
                     onOpenStudio: { selectedTab = .studio },
                     onOpenAccounts: { selectedTab = .accounts },
                     onSwitchAccount: { switchAccountAndOpenFeed(to: $0, loadingURL: nil) }
@@ -141,13 +143,13 @@ struct CompanionContentView: View {
                     theme: theme,
                     sessionResetNonce: $sessionResetNonce,
                     onSwitchAccount: { switchAccountAndOpenFeed(to: $0, loadingURL: $1) },
-                    onOpenURLInFeed: openURLInLiveFeed,
+                    onOpenInSafari: openInSafari,
                     onAccountCreated: handleAccountCreated
                 )
                 .tabItem { Label("Accounts", systemImage: "person.2.circle.fill") }
                 .tag(CompanionTab.accounts)
 
-                LibraryTabView(theme: theme, onOpenURL: openURLInLiveFeed)
+                LibraryTabView(theme: theme, onOpenURL: openInSafari)
                     .tabItem { Label("Library", systemImage: "bookmark.fill") }
                     .badge(store.queuedPosts.count)
                     .tag(CompanionTab.library)
@@ -177,32 +179,38 @@ struct CompanionContentView: View {
         }
         .tint(theme.tint)
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.toastMessage)
+        .fullScreenCover(item: $safariDestination) { item in
+            SafariBrowserView(url: item.url, tintColor: theme.tint)
+                .ignoresSafeArea()
+        }
         .onChange(of: store.settings) { _, _ in store.persistAndSync(immediate: false) }
         .onContinueUserActivity("com.wrist.viewpost") { activity in
             if let url = activity.webpageURL {
-                openURLInLiveFeed(url)
+                openInSafari(url)
             } else {
-                showNativeCards = false
+                feedSurface = .safari
                 selectedTab = .feed
             }
         }
     }
 
-    private func openURLInLiveFeed(_ url: URL) {
-        let key = LiveWebController.sessionKey(accountID: store.activeAccountID, isEphemeral: store.shouldUseEphemeralWebSession, nonce: sessionResetNonce)
-        webController.navigate(to: url, sessionKey: key)
-        showNativeCards = false
-        selectedTab = .feed
+    private func openInSafari(_ url: URL) {
+        guard let safeURL = SafariBrowserView.safeWebURL(from: url) else { return }
+        safariDestination = SafariURLItem(url: safeURL)
     }
 
     private func handleAccountCreated(hasNativeSource: Bool) {
         webController.clearSessionState()
-        if !hasNativeSource, let loginURL = URL(string: AppBrand.loginWebURLString) {
-            let key = LiveWebController.sessionKey(accountID: store.activeAccountID, isEphemeral: store.shouldUseEphemeralWebSession, nonce: sessionResetNonce)
-            webController.navigate(to: loginURL, sessionKey: key)
+        if hasNativeSource {
+            feedSurface = .cards
+            selectedTab = .feed
+        } else {
+            feedSurface = .safari
+            selectedTab = .feed
+            if let loginURL = URL(string: AppBrand.loginWebURLString) {
+                openInSafari(loginURL)
+            }
         }
-        showNativeCards = hasNativeSource
-        selectedTab = .feed
     }
 
     private func switchAccountAndOpenFeed(to accountID: UUID, loadingURL url: URL?) {
@@ -212,9 +220,11 @@ struct CompanionContentView: View {
         let targetKey = LiveWebController.sessionKey(accountID: accountID, isEphemeral: targetEphemeral, nonce: sessionResetNonce)
 
         if switching { webController.clearSessionState() }
-        if let url { webController.navigate(to: url, sessionKey: targetKey) }
+        if let url {
+            webController.navigate(to: url, sessionKey: targetKey)
+            feedSurface = .isolated
+        }
         if switching { store.switchAccount(to: accountID) }
-        showNativeCards = false
         selectedTab = .feed
     }
 
@@ -223,7 +233,8 @@ struct CompanionContentView: View {
         Task {
             await webController.purgeActiveWebData()
             store.resetDefaults()
-            showNativeCards = false
+            feedSurface = .safari
+            safariDestination = nil
             webController.clearSessionState()
             sessionResetNonce += 1
             for id in oldIDs {
@@ -241,7 +252,7 @@ private struct AccountsTabView: View {
     let theme: AccentTheme
     @Binding var sessionResetNonce: Int
     let onSwitchAccount: (UUID, URL?) -> Void
-    let onOpenURLInFeed: (URL) -> Void
+    let onOpenInSafari: (URL) -> Void
     let onAccountCreated: (Bool) -> Void
 
     @State private var searchInput = ""
@@ -342,7 +353,7 @@ private struct AccountsTabView: View {
         } header: {
             Text("Your Accounts")
         } footer: {
-            Text("Each account uses its own isolated WebKit cookie store so multiple real \(AppBrand.platformName) accounts stay signed in simultaneously without colliding.")
+            Text("Sign In opens Apple In-App Safari so Google, Apple, Passkeys, iCloud Keychain, and passwords work natively. Optional Isolated WebView keeps separate cookie stores per account.")
         }
     }
 
@@ -388,7 +399,8 @@ private struct AccountsTabView: View {
             if !isSignedIn {
                 Button {
                     Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                    if let loginURL = URL(string: AppBrand.loginWebURLString) { onSwitchAccount(account.id, loginURL) }
+                    if account.id != store.activeAccountID { store.switchAccount(to: account.id) }
+                    if let loginURL = URL(string: AppBrand.loginWebURLString) { onOpenInSafari(loginURL) }
                 } label: {
                     TagPill.accent("Sign In", theme: theme)
                 }
@@ -420,8 +432,14 @@ private struct AccountsTabView: View {
         .contextMenu {
             Button { openEditor(for: account) } label: { Label("Rename / Edit Account", systemImage: "pencil") }
             if let loginURL = URL(string: AppBrand.loginWebURLString) {
+                Button {
+                    if account.id != store.activeAccountID { store.switchAccount(to: account.id) }
+                    onOpenInSafari(loginURL)
+                } label: {
+                    Label("Sign In (In-App Safari)", systemImage: "safari.fill")
+                }
                 Button { onSwitchAccount(account.id, loginURL) } label: {
-                    Label("Open Sign In", systemImage: "person.crop.circle.badge.checkmark")
+                    Label("Open in Isolated WebView", systemImage: "rectangle.stack.person.crop")
                 }
             }
             Button(role: .destructive) { accountPendingSignOut = account } label: {
@@ -461,7 +479,7 @@ private struct AccountsTabView: View {
                         Button {
                             if let url = post.webURL {
                                 Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                                onOpenURLInFeed(url)
+                                onOpenInSafari(url)
                             }
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
@@ -509,7 +527,7 @@ private struct AccountsTabView: View {
         } header: {
             Label("iPhone Search · Never Synced to Watch", systemImage: "lock.fill")
         } footer: {
-            Text("Opens search directly inside your signed-in \(AppBrand.platformName) feed. History stays strictly on this iPhone.")
+            Text("Opens search directly in Apple In-App Safari using your signed-in \(AppBrand.platformName) session. History stays strictly on this iPhone.")
         }
     }
 
@@ -534,7 +552,7 @@ private struct AccountsTabView: View {
         let clean = raw.trimmed
         guard !clean.isEmpty else { return }
         store.recordLocalSearch(clean)
-        if let searchURL = AppBrand.searchWebURL(query: clean) { onOpenURLInFeed(searchURL) }
+        if let searchURL = AppBrand.searchWebURL(query: clean) { onOpenInSafari(searchURL) }
     }
 
     private func signOut(account: AccountProfile) {
@@ -1075,7 +1093,7 @@ private struct WatchOLEDDeviceCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text(AppBrand.appName).font(.headline)
-                    TagPill(text: "v5.0", tint: theme.tint)
+                    TagPill(text: "v5.1", tint: theme.tint)
                 }
                 HStack(spacing: 6) {
                     AvatarBadge(initials: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 17)

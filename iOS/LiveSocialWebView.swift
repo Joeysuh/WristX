@@ -292,6 +292,41 @@ private enum WebNavPolicy {
         // Block native app hijack deep links (reddit://, twitter://, x://, fb://, intent://) so sign-in stays in-app.
         return .cancel
     }
+
+    @MainActor
+    static func topMostViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let root = activeScene?.windows.first(where: \.isKeyWindow)?.rootViewController ?? activeScene?.windows.first?.rootViewController
+        var current = root
+        while let presented = current?.presentedViewController {
+            current = presented
+        }
+        return current
+    }
+
+    @MainActor
+    static func presentAlert(message: String, completion: @escaping () -> Void) {
+        guard let presenter = topMostViewController() else {
+            completion()
+            return
+        }
+        let alert = UIAlertController(title: AppBrand.platformName, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completion() })
+        presenter.present(alert, animated: true)
+    }
+
+    @MainActor
+    static func presentConfirm(message: String, completion: @escaping (Bool) -> Void) {
+        guard let presenter = topMostViewController() else {
+            completion(false)
+            return
+        }
+        let alert = UIAlertController(title: AppBrand.platformName, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completion(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completion(true) })
+        presenter.present(alert, animated: true)
+    }
 }
 
 fileprivate final class LiveWebPopupCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
@@ -380,6 +415,28 @@ fileprivate final class LiveWebPopupCoordinator: NSObject, WKNavigationDelegate,
             self?.controller?.dismissPopup(webView)
         }
     }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        WebNavPolicy.dispatchToMain {
+            WebNavPolicy.presentAlert(message: message, completion: completionHandler)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        WebNavPolicy.dispatchToMain {
+            WebNavPolicy.presentConfirm(message: message, completion: completionHandler)
+        }
+    }
 }
 
 struct PopupSocialWebView: UIViewRepresentable {
@@ -414,6 +471,7 @@ struct LiveSocialWebView: UIViewRepresentable {
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsPictureInPictureMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -593,6 +651,28 @@ struct LiveSocialWebView: UIViewRepresentable {
                 controller.presentPopup(popup, initialURL: navigationAction.request.url)
             }
             return popup
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping () -> Void
+        ) {
+            WebNavPolicy.dispatchToMain {
+                WebNavPolicy.presentAlert(message: message, completion: completionHandler)
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (Bool) -> Void
+        ) {
+            WebNavPolicy.dispatchToMain {
+                WebNavPolicy.presentConfirm(message: message, completion: completionHandler)
+            }
         }
     }
 }
