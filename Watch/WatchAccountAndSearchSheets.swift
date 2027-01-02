@@ -9,7 +9,7 @@ struct WatchAccountSheet: View {
     @State private var newLabel = ""
     @State private var newHandle = ""
     @State private var newIsPrivateWeb = false
-    @State private var showingEditActive = false
+    @State private var accountBeingEdited: AccountProfile?
 
     private var accent: Color { store.settings.resolvedAccent }
     private var accentForeground: Color { store.settings.resolvedAccentForeground }
@@ -26,70 +26,71 @@ struct WatchAccountSheet: View {
                         }
                     }
                 } footer: {
-                    Text(store.activeAccount.ephemeralWebSession
-                         ? "\(store.activeAccount.label) uses a private web session."
-                         : "\(store.activeAccount.label) keeps its real \(AppBrand.platformName) sign-in on Watch.")
+                    Text(store.shouldUseEphemeralWebSession
+                         ? "Private session is on (Watch cookies are cleared when closed)."
+                         : "Sign in once on Watch to stay signed in. Apple keeps iPhone Safari and Watch web logins separate.")
                 }
 
-                Section("Accounts") {
-                    ForEach(store.accounts) { account in
+                if !store.accounts.isEmpty {
+                    Section("Saved Profiles") {
+                        ForEach(store.accounts) { account in
+                            Button {
+                                WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                                store.switchAccount(to: account.id)
+                                dismiss()
+                                if account.hasLiveNativeSource { Task { await store.refreshFeed() } }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    WatchAvatar(text: account.badgeInitial, colorHex: account.colorHex, size: 24)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(account.label)
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(Color.white)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.85)
+                                        Text(accountSubtitle(account))
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(Color.secondary)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.85)
+                                    }
+                                    Spacer(minLength: 2)
+                                    if account.id == store.activeAccountID {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.footnote)
+                                            .foregroundStyle(accent)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        .onDelete { offsets in
+                            offsets.compactMap { store.accounts.indices.contains($0) ? store.accounts[$0].id : nil }
+                                .forEach { store.deleteAccount(id: $0) }
+                        }
+                    }
+                }
+
+                if let active = store.activeAccount {
+                    Section("Active Profile") {
                         Button {
                             WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                            store.switchAccount(to: account.id)
-                            dismiss()
-                            if account.hasLiveNativeSource { Task { await store.refreshFeed() } }
+                            accountBeingEdited = active
                         } label: {
-                            HStack(spacing: 8) {
-                                WatchAvatar(text: account.badgeInitial, colorHex: account.colorHex, size: 24)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(account.label)
-                                        .font(.footnote.weight(.semibold))
-                                        .foregroundStyle(Color.white)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
-                                    Text(accountSubtitle(account))
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(Color.secondary)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
-                                }
-                                Spacer(minLength: 2)
-                                if account.id == store.activeAccountID {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.footnote)
-                                        .foregroundStyle(accent)
-                                }
+                            Label("Edit \(active.label)", systemImage: "pencil").font(.footnote)
+                        }
+                        Toggle("Private Session", isOn: Binding(
+                            get: { active.ephemeralWebSession },
+                            set: { value in
+                                store.updateActiveAccount(label: active.label, handle: active.handle, colorHex: active.colorHex, ephemeralWebSession: value)
                             }
-                            .padding(.vertical, 2)
-                        }
+                        ))
+                        .font(.footnote)
                     }
-                    .onDelete { offsets in
-                        guard store.accounts.count > 1 else { return }
-                        offsets.compactMap { store.accounts.indices.contains($0) ? store.accounts[$0].id : nil }
-                            .forEach { store.deleteAccount(id: $0) }
-                    }
-                    .deleteDisabled(store.accounts.count <= 1)
                 }
 
-                Section("Active Account") {
-                    Button {
-                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                        showingEditActive = true
-                    } label: {
-                        Label("Edit \(store.activeAccount.label)", systemImage: "pencil").font(.footnote)
-                    }
-                    Toggle("Private Session", isOn: Binding(
-                        get: { store.activeAccount.ephemeralWebSession },
-                        set: { value in
-                            let current = store.activeAccount
-                            store.updateActiveAccount(label: current.label, handle: current.handle, colorHex: current.colorHex, ephemeralWebSession: value)
-                        }
-                    ))
-                    .font(.footnote)
-                }
-
-                Section("Add Account") {
-                    TextField("Account Name", text: $newLabel).font(.caption)
+                Section("Add Profile (Optional)") {
+                    TextField("Profile Name", text: $newLabel).font(.caption)
                     TextField(AppBrand.platformName == "X" ? "@handle (optional)" : "u/user (optional)", text: $newHandle)
                         .font(.caption)
                         .textInputAutocapitalization(.never)
@@ -112,7 +113,7 @@ struct WatchAccountSheet: View {
                 }
             }
             .navigationTitle("Accounts")
-            .sheet(isPresented: $showingEditActive) { EditAccountWatchSheet(account: store.activeAccount) }
+            .sheet(item: $accountBeingEdited) { EditAccountWatchSheet(account: $0) }
         }
     }
 

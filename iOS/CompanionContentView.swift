@@ -119,6 +119,7 @@ struct CompanionContentView: View {
     @State private var selectedTab: CompanionTab = .feed
     @State private var feedSurface: CompanionFeedSurface = .safari
     @State private var safariDestination: SafariURLItem?
+    @State private var didAutoLaunchSafari = false
     @State private var sessionResetNonce = 0
 
     private var theme: AccentTheme { AccentTheme(preset: store.settings.accentPreset, scheme: colorScheme) }
@@ -183,8 +184,21 @@ struct CompanionContentView: View {
             SafariBrowserView(url: item.url, tintColor: theme.tint)
                 .ignoresSafeArea()
         }
+        .task {
+            guard !didAutoLaunchSafari else { return }
+            didAutoLaunchSafari = true
+            guard store.settings.autoOpenSafariOnLaunch,
+                  !store.settings.hasLiveNativeSource,
+                  feedSurface == .safari,
+                  safariDestination == nil,
+                  let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) else { return }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled, safariDestination == nil else { return }
+            openInSafari(url)
+        }
         .onChange(of: store.settings) { _, _ in store.persistAndSync(immediate: false) }
         .onContinueUserActivity("com.wrist.viewpost") { activity in
+            didAutoLaunchSafari = true
             if let url = activity.webpageURL {
                 openInSafari(url)
             } else {
@@ -269,6 +283,7 @@ private struct AccountsTabView: View {
     var body: some View {
         NavigationStack {
             List {
+                safariSessionSection
                 accountsSection
                 searchSection
             }
@@ -279,10 +294,10 @@ private struct AccountsTabView: View {
                         Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
                         showingAddAccount = true
                     } label: { Image(systemName: "person.badge.plus") }
-                    .accessibilityLabel("Add Real Account")
+                    .accessibilityLabel("Add Profile")
                 }
             }
-            .task(id: "\(store.accounts.count)-\(store.activeAccountID.uuidString)-\(sessionResetNonce)") {
+            .task(id: "\(store.accounts.count)-\(store.storageAccountID.uuidString)-\(sessionResetNonce)") {
                 await refreshSignedInBadges()
             }
             .onChange(of: webController.isSignedIn) { _, signedIn in
@@ -303,7 +318,7 @@ private struct AccountsTabView: View {
                 }
             }
             .alert(
-                "Sign Out of \(accountPendingSignOut?.label ?? store.activeAccount.label)?",
+                "Sign Out of \(accountPendingSignOut?.label ?? AppBrand.platformName)?",
                 isPresented: Binding(get: { accountPendingSignOut != nil }, set: { if !$0 { accountPendingSignOut = nil } })
             ) {
                 Button("Sign Out & Clear Cookies", role: .destructive) {
@@ -314,8 +329,44 @@ private struct AccountsTabView: View {
                 }
                 Button("Cancel", role: .cancel) { accountPendingSignOut = nil }
             } message: {
-                Text("Clears cookies and site data for this account only. Other signed-in accounts stay connected.")
+                Text("Clears isolated WebView cookies and site data for this profile only.")
             }
+        }
+    }
+
+    private var safariSessionSection: some View {
+        Section {
+            Button {
+                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                if let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
+                    onOpenInSafari(url)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "safari.fill").foregroundStyle(theme.tint)
+                    Text("Open Live \(AppBrand.platformName)").font(.body.weight(.semibold)).foregroundStyle(Color.primary)
+                    Spacer()
+                    Image(systemName: "arrow.up.right").font(.caption.weight(.semibold)).foregroundStyle(Color.secondary)
+                }
+            }
+
+            Button {
+                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                if let loginURL = URL(string: AppBrand.loginWebURLString) {
+                    onOpenInSafari(loginURL)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "person.crop.circle.badge.checkmark").foregroundStyle(theme.tint)
+                    Text("Sign In to \(AppBrand.platformName)").font(.body.weight(.medium)).foregroundStyle(Color.primary)
+                    Spacer()
+                    TagPill.accent("Safari", theme: theme)
+                }
+            }
+        } header: {
+            Text("Apple In-App Safari")
+        } footer: {
+            Text("Google, Apple, Passkeys, iCloud Keychain, and passwords work natively. Apple keeps iPhone Safari and Apple Watch logins separate — sign in once on each device.")
         }
     }
 
@@ -325,35 +376,37 @@ private struct AccountsTabView: View {
                 accountRow(account)
             }
 
-            Button {
-                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                accountBeingEdited = store.activeAccount
-            } label: {
-                Label("Rename / Edit \(store.activeAccount.label)", systemImage: "pencil.circle")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Color.primary)
-            }
+            if let active = store.activeAccount {
+                Button {
+                    Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                    accountBeingEdited = active
+                } label: {
+                    Label("Rename / Edit \(active.label)", systemImage: "pencil.circle")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.primary)
+                }
 
-            Button(role: .destructive) {
-                Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                accountPendingSignOut = store.activeAccount
-            } label: {
-                Label("Sign Out & Clear Cookies", systemImage: "rectangle.portrait.and.arrow.right")
-                    .font(.subheadline.weight(.medium))
+                Button(role: .destructive) {
+                    Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+                    accountPendingSignOut = active
+                } label: {
+                    Label("Clear Isolated WebView Cookies", systemImage: "rectangle.portrait.and.arrow.right")
+                        .font(.subheadline.weight(.medium))
+                }
             }
 
             Button {
                 Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
                 showingAddAccount = true
             } label: {
-                Label("Add Real Account", systemImage: "plus.circle.fill")
+                Label("Add Profile (Optional)", systemImage: "plus.circle.fill")
                     .font(.body.weight(.medium))
                     .foregroundStyle(theme.tint)
             }
         } header: {
-            Text("Your Accounts")
+            Text("Saved Profiles (Optional)")
         } footer: {
-            Text("Sign In opens Apple In-App Safari so Google, Apple, Passkeys, iCloud Keychain, and passwords work natively. Optional Isolated WebView keeps separate cookie stores per account.")
+            Text("No placeholder accounts are created. Add a profile only if you want separate saved lists, isolated alt-account WebView containers, or a custom API/RSS feed.")
         }
     }
 
@@ -411,17 +464,16 @@ private struct AccountsTabView: View {
         }
         .padding(.vertical, 3)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if store.accounts.count > 1 {
-                Button(role: .destructive) {
-                    let deletingActive = (account.id == store.activeAccountID)
-                    signedInAccountIDs.remove(account.id)
-                    store.deleteAccount(id: account.id)
-                    if deletingActive {
-                        webController.clearSessionState()
-                        sessionResetNonce += 1
-                    }
-                } label: { Label("Delete", systemImage: "trash") }
-            }
+            Button(role: .destructive) {
+                let deletingActive = (account.id == store.activeAccountID)
+                signedInAccountIDs.remove(account.id)
+                store.deleteAccount(id: account.id)
+                if deletingActive {
+                    webController.clearSessionState()
+                    sessionResetNonce += 1
+                }
+            } label: { Label("Delete", systemImage: "trash") }
+
             Button { accountPendingSignOut = account } label: {
                 Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
             }
@@ -430,7 +482,7 @@ private struct AccountsTabView: View {
                 .tint(theme.tint)
         }
         .contextMenu {
-            Button { openEditor(for: account) } label: { Label("Rename / Edit Account", systemImage: "pencil") }
+            Button { openEditor(for: account) } label: { Label("Rename / Edit Profile", systemImage: "pencil") }
             if let loginURL = URL(string: AppBrand.loginWebURLString) {
                 Button {
                     if account.id != store.activeAccountID { store.switchAccount(to: account.id) }
@@ -443,7 +495,7 @@ private struct AccountsTabView: View {
                 }
             }
             Button(role: .destructive) { accountPendingSignOut = account } label: {
-                Label("Sign Out & Clear Cookies", systemImage: "rectangle.portrait.and.arrow.right")
+                Label("Clear Isolated Cookies", systemImage: "rectangle.portrait.and.arrow.right")
             }
         }
     }
@@ -646,7 +698,11 @@ private struct LibraryTabView: View {
                             remove(ids: Set(offsets.compactMap { displayedPosts.indices.contains($0) ? displayedPosts[$0].id : nil }))
                         }
                     } header: {
-                        Text("\(store.activeAccount.label) · \(segment == .saved ? "Saved" : "Synced to Apple Watch")")
+                        if let active = store.activeAccount {
+                            Text("\(active.label) · \(segment == .saved ? "Saved" : "Synced to Apple Watch")")
+                        } else {
+                            Text(segment == .saved ? "Saved" : "Synced to Apple Watch")
+                        }
                     }
                 }
             }
@@ -888,8 +944,9 @@ private struct WatchStudioTabView: View {
     }
 
     private var watchExperienceSection: some View {
-        Section("Watch Experience") {
-            Toggle("Auto-Open Live Web", isOn: Binding(get: { store.settings.launchMode == .liveWeb }, set: { store.settings.launchMode = $0 ? .liveWeb : .nativeCards }))
+        Section("App & Watch Experience") {
+            Toggle("Auto-Open \(AppBrand.platformName) on iPhone Launch", isOn: $store.settings.autoOpenSafariOnLaunch)
+            Toggle("Auto-Open Live Web on Watch", isOn: Binding(get: { store.settings.launchMode == .liveWeb }, set: { store.settings.launchMode = $0 ? .liveWeb : .nativeCards }))
             Toggle("Stay Signed In on Watch", isOn: $store.settings.staySignedInWeb)
             Toggle("Haptics", isOn: $store.settings.hapticsEnabled)
             Toggle("Auto-Play Videos", isOn: $store.settings.autoPlayVideos)
@@ -1093,12 +1150,18 @@ private struct WatchOLEDDeviceCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text(AppBrand.appName).font(.headline)
-                    TagPill(text: "v5.1", tint: theme.tint)
+                    TagPill(text: "v5.2", tint: theme.tint)
                 }
                 HStack(spacing: 6) {
-                    AvatarBadge(initials: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 17)
-                    Text("\(store.activeAccount.label) · \(store.activeAccount.displaySubtitle)")
-                        .font(.caption.weight(.medium)).foregroundStyle(Color.secondary).lineLimit(1)
+                    if let active = store.activeAccount {
+                        AvatarBadge(initials: active.badgeInitial, colorHex: active.colorHex, size: 17)
+                        Text("\(active.label) · \(active.displaySubtitle)")
+                            .font(.caption.weight(.medium)).foregroundStyle(Color.secondary).lineLimit(1)
+                    } else {
+                        Image(systemName: "safari.fill").font(.caption).foregroundStyle(theme.tint)
+                        Text("Live \(AppBrand.platformName) · Safari")
+                            .font(.caption.weight(.medium)).foregroundStyle(Color.secondary).lineLimit(1)
+                    }
                 }
                 HStack(spacing: 6) {
                     Circle().fill(syncColor).frame(width: 7, height: 7)
@@ -1125,7 +1188,9 @@ private struct WatchOLEDDeviceCard: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
                 BrandMarkView(size: 9)
-                AvatarBadge(initials: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 11)
+                if let active = store.activeAccount {
+                    AvatarBadge(initials: active.badgeInitial, colorHex: active.colorHex, size: 11)
+                }
                 Spacer()
                 Text("10:09").font(.system(size: 8, weight: .semibold)).monospacedDigit().foregroundStyle(.white.opacity(0.9))
             }

@@ -56,7 +56,7 @@ struct CompanionFeedPreviewView: View {
     }
 
     private var liveSessionID: String {
-        LiveWebController.sessionKey(accountID: store.activeAccountID, isEphemeral: store.shouldUseEphemeralWebSession, nonce: sessionResetNonce)
+        LiveWebController.sessionKey(accountID: store.storageAccountID, isEphemeral: store.shouldUseEphemeralWebSession, nonce: sessionResetNonce)
     }
 
     private var popupBinding: Binding<PopupWebSession?> {
@@ -241,21 +241,23 @@ struct CompanionFeedPreviewView: View {
 
     private var activeAccountMenu: some View {
         Menu {
-            Section("Accounts") {
-                ForEach(store.accounts) { account in
-                    Button {
-                        haptic()
-                        onSwitchAccount(account.id)
-                    } label: {
-                        if account.id == store.activeAccountID {
-                            Label("\(account.label) (\(account.modeLabel))", systemImage: "checkmark")
-                        } else {
-                            Text("\(account.label) (\(account.modeLabel))")
+            if !store.accounts.isEmpty {
+                Section("Profiles") {
+                    ForEach(store.accounts) { account in
+                        Button {
+                            haptic()
+                            onSwitchAccount(account.id)
+                        } label: {
+                            if account.id == store.activeAccountID {
+                                Label("\(account.label) (\(account.modeLabel))", systemImage: "checkmark")
+                            } else {
+                                Text("\(account.label) (\(account.modeLabel))")
+                            }
                         }
                     }
                 }
+                Divider()
             }
-            Divider()
             Button {
                 haptic()
                 openLoginInSafari()
@@ -263,7 +265,7 @@ struct CompanionFeedPreviewView: View {
                 Label("Sign In (In-App Safari)", systemImage: "safari.fill")
             }
             Button(action: onOpenAccounts) {
-                Label("Manage Accounts", systemImage: "person.2.circle")
+                Label("Accounts & Search", systemImage: "person.2.circle")
             }
             if isShowingCards && AppBrand.platformName == "Reddit" {
                 Menu {
@@ -284,28 +286,35 @@ struct CompanionFeedPreviewView: View {
                 }
             }
         } label: {
-            HStack(spacing: 3) {
-                AvatarBadge(initials: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 22)
-                    .overlay(alignment: .bottomTrailing) {
-                        if webController.isSignedIn {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 8, height: 8)
-                                .overlay(Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.5))
-                                .offset(x: 1, y: 1)
+            if let active = store.activeAccount {
+                HStack(spacing: 3) {
+                    AvatarBadge(initials: active.badgeInitial, colorHex: active.colorHex, size: 22)
+                        .overlay(alignment: .bottomTrailing) {
+                            if webController.isSignedIn {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 8, height: 8)
+                                    .overlay(Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.5))
+                                    .offset(x: 1, y: 1)
+                            }
                         }
-                    }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(Color.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Color.secondary)
+                }
+                .padding(.leading, 2)
+                .padding(.trailing, 4)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color(.secondarySystemGroupedBackground)))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
+            } else {
+                Image(systemName: "person.crop.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.tint)
+                    .frame(width: 28, height: 28)
             }
-            .padding(.leading, 2)
-            .padding(.trailing, 4)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(Color(.secondarySystemGroupedBackground)))
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
         }
-        .accessibilityLabel("Account menu, \(store.activeAccount.label)")
+        .accessibilityLabel(store.activeAccount.map { "Account menu, \($0.label)" } ?? "Sign in and account menu")
     }
 
     // MARK: - Default Surface: Apple In-App Safari Hub (Full Google, Apple, Passkey & Password Sign-In)
@@ -338,16 +347,16 @@ struct CompanionFeedPreviewView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(AppBrand.appName).font(.title3.weight(.bold))
-                        TagPill(text: "Safari Sign-In", systemImage: "checkmark.shield.fill", tint: .green)
+                        TagPill(text: "Live Safari", systemImage: "checkmark.shield.fill", tint: .green)
                     }
-                    Text("Signed in via Apple In-App Safari")
+                    Text(store.settings.autoOpenSafariOnLaunch ? "Auto-opens \(AppBrand.platformName) on launch" : "Tap below to open \(AppBrand.platformName)")
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
                 }
                 Spacer(minLength: 0)
             }
 
-            Text("Sign in to your real \(AppBrand.platformName) account with Google, Apple, Passkeys, iCloud Keychain, or password — no embedded WebView blocks.")
+            Text("Sign in once on iPhone and once on Apple Watch. Google, Apple, Passkeys, iCloud Keychain, and passwords all work natively.")
                 .font(.subheadline)
                 .foregroundStyle(Color.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -653,7 +662,7 @@ struct CompanionFeedPreviewView: View {
         ZStack {
             LiveSocialWebView(
                 controller: webController,
-                accountID: store.activeAccountID,
+                accountID: store.storageAccountID,
                 isEphemeral: store.shouldUseEphemeralWebSession,
                 sessionResetNonce: sessionResetNonce,
                 initialURL: initialWebURL

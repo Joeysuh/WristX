@@ -16,7 +16,7 @@ final class AppStore: NSObject, ObservableObject {
         }
     }
     @Published var accounts: [AccountProfile]
-    @Published var activeAccountID: UUID
+    @Published var activeAccountID: UUID?
     @Published var channels: [FeedChannel]
     @Published var activeChannel: FeedChannel
     @Published var posts: [SocialPost] { didSet { recomputeVisiblePosts() } }
@@ -56,6 +56,7 @@ final class AppStore: NSObject, ObservableObject {
     private static let maxQueue = 25
     private static let maxSearches = 25
     nonisolated private static let contextKey = "sync_payload_v2"
+    static let defaultStorageBucketID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
     private static let settingsKey = "\(AppBrand.storagePrefix).settings"
     private static let accountsKey = "\(AppBrand.storagePrefix).accounts"
@@ -65,25 +66,40 @@ final class AppStore: NSObject, ObservableObject {
     private static let readTodayDateKey = "\(AppBrand.storagePrefix).stats.readTodayDate"
 
     var unreadCount: Int { posts.filter { !readPostIDs.contains($0.id) }.count }
-    var activeAccount: AccountProfile { accounts.first { $0.id == activeAccountID } ?? accounts[0] }
-    var shouldUseEphemeralWebSession: Bool { activeAccount.ephemeralWebSession || !settings.staySignedInWeb }
+    var activeAccount: AccountProfile? {
+        guard let id = activeAccountID else { return nil }
+        return accounts.first { $0.id == id }
+    }
+    var storageAccountID: UUID { activeAccountID ?? Self.defaultStorageBucketID }
+    var activeAccountDisplayName: String { activeAccount?.label ?? AppBrand.platformName }
+    var shouldUseEphemeralWebSession: Bool { (activeAccount?.ephemeralWebSession ?? false) || !settings.staySignedInWeb }
+
+    private static func isLegacyPlaceholderAccount(_ account: AccountProfile) -> Bool {
+        AppBrand.legacyPlaceholderAccountLabels.contains(account.label.trimmed)
+            && account.handle.trimmed.isEmpty
+            && !account.hasLiveNativeSource
+    }
 
     override init() {
         let defaults = UserDefaults.standard
         var loadedSettings = Self.loadJSON(WatchQOLSettings.self, key: Self.settingsKey) ?? WatchQOLSettings()
-        let loadedAccounts = Self.loadJSON([AccountProfile].self, key: Self.accountsKey).flatMap { $0.isEmpty ? nil : $0 }
-            ?? AppBrand.defaultAccounts
-        let resolvedID = defaults.string(forKey: Self.activeAccountKey)
+        let rawLoadedAccounts = Self.loadJSON([AccountProfile].self, key: Self.accountsKey) ?? AppBrand.defaultAccounts
+        let loadedAccounts = rawLoadedAccounts.filter { !Self.isLegacyPlaceholderAccount($0) }
+        if loadedAccounts.count != rawLoadedAccounts.count {
+            Self.saveJSON(loadedAccounts, key: Self.accountsKey)
+        }
+        let resolvedID: UUID? = defaults.string(forKey: Self.activeAccountKey)
             .flatMap(UUID.init(uuidString:))
             .flatMap { id in loadedAccounts.contains { $0.id == id } ? id : nil }
-            ?? loadedAccounts[0].id
-        if let active = loadedAccounts.first(where: { $0.id == resolvedID }) {
+            ?? loadedAccounts.first?.id
+        if let activeID = resolvedID, let active = loadedAccounts.first(where: { $0.id == activeID }) {
             loadedSettings.apiToken = active.apiToken
             loadedSettings.customFeedURL = active.customFeedURL
         }
         let loadedChannels = Self.loadJSON([FeedChannel].self, key: Self.channelsKey).flatMap { $0.isEmpty ? nil : $0 }
             ?? AppBrand.defaultChannels
-        let snapshot = Self.loadAccountSnapshot(id: resolvedID)
+        let bucketID = resolvedID ?? Self.defaultStorageBucketID
+        let snapshot = Self.loadAccountSnapshot(id: bucketID)
         let today = Self.todayDateString()
         let loadedReadToday: Int
         if defaults.string(forKey: Self.readTodayDateKey) == today {
@@ -132,30 +148,36 @@ final class AppStore: NSObject, ObservableObject {
 
     private func syncCredentialsBackToActiveAccountIfNeeded() {
         guard !isSwitchingAccount, !isApplyingRemoteContext,
-              let idx = accounts.firstIndex(where: { $0.id == activeAccountID }) else { return }
+              let activeID = activeAccountID,
+              let idx = accounts.firstIndex(where: { $0.id == activeID }) else { return }
         if accounts[idx].apiToken != settings.apiToken || accounts[idx].customFeedURL != settings.customFeedURL {
             accounts[idx].apiToken = settings.apiToken
             accounts[idx].customFeedURL = settings.customFeedURL
         }
     }
 
-    // MARK: - Multi-Account Switching
+    // MARK: - Optional Multi-Account Switching
 
-    func switchAccount(to id: UUID) {
-        guard let target = accounts.first(where: { $0.id == id }), target.id != activeAccountID else { return }
+    func switchAccount(to id: UUID?) {
+        guard id != activeAccountID else { return }
+        let target = id.flatMap { targetID in accounts.first { $0.id == targetID } }
+        if id != nil && target == nil { return }
+
         isSwitchingAccount = true
         defer { isSwitchingAccount = false }
 
-        activeAccountID = target.id
-        settings.apiToken = target.apiToken
-        settings.customFeedURL = target.customFeedURL
+        activeAccountID = target?.id
+        settings.apiToken = target?.apiToken ?? ""
+        settings.customFeedURL = target?.customFeedURL ?? ""
         nextCursor = nil
         hasMorePages = false
         lastTestResult = nil
 
-        applyAccountSnapshot(Self.loadAccountSnapshot(id: target.id))
+        applyAccountSnapshot(Self.loadAccountSnapshot(id: target?.id ?? Self.defaultStorageBucketID))
         persistAndSync(immediate: true)
-        showToast("Switched to \(target.label) (\(target.modeLabel))", isError: false)
+        if let target {
+            showToast("Switched to \(target.label)", isError: false)
+        }
     }
 
     func addAccount(label: String, handle: String = "", colorHex: String, apiToken: String = "", customFeedURL: String = "", ephemeralWebSession: Bool = false) {
@@ -174,7 +196,8 @@ final class AppStore: NSObject, ObservableObject {
     }
 
     func updateActiveAccount(label: String, handle: String, colorHex: String, ephemeralWebSession: Bool) {
-        guard let idx = accounts.firstIndex(where: { $0.id == activeAccountID }) else { return }
+        guard let activeID = activeAccountID,
+              let idx = accounts.firstIndex(where: { $0.id == activeID }) else { return }
         if !label.trimmed.isEmpty { accounts[idx].label = label.trimmed }
         accounts[idx].handle = handle.trimmed
         accounts[idx].colorHex = colorHex
@@ -183,7 +206,6 @@ final class AppStore: NSObject, ObservableObject {
     }
 
     func deleteAccount(id: UUID) {
-        guard accounts.count > 1 else { return }
         let wasActive = (id == activeAccountID)
         accounts.removeAll { $0.id == id }
         let defaults = UserDefaults.standard
@@ -194,8 +216,11 @@ final class AppStore: NSObject, ObservableObject {
         #if os(iOS)
         Task { await Self.purgeWebDataStore(for: id, deleteContainer: true) }
         #endif
-        if wasActive, let first = accounts.first { switchAccount(to: first.id) }
-        else { persistAndSync(immediate: true) }
+        if wasActive {
+            switchAccount(to: accounts.first?.id)
+        } else {
+            persistAndSync(immediate: true)
+        }
     }
 
     #if os(iOS)
@@ -234,11 +259,11 @@ final class AppStore: NSObject, ObservableObject {
     #endif
 
     func searchHistoryCount(for accountID: UUID) -> Int {
-        accountID == activeAccountID ? localSearches.count : Self.loadLocalSearches(accountID: accountID).count
+        accountID == storageAccountID ? localSearches.count : Self.loadLocalSearches(accountID: accountID).count
     }
 
     func savedCount(for accountID: UUID) -> Int {
-        accountID == activeAccountID ? savedPosts.count : (Self.loadJSON([SocialPost].self, key: Self.accountKey("saved", accountID))?.count ?? 0)
+        accountID == storageAccountID ? savedPosts.count : (Self.loadJSON([SocialPost].self, key: Self.accountKey("saved", accountID))?.count ?? 0)
     }
 
     // MARK: - Device-Isolated Search (NEVER synced between Watch & iPhone)
@@ -249,17 +274,17 @@ final class AppStore: NSObject, ObservableObject {
         localSearches.removeAll { $0.query.caseInsensitiveCompare(trimmed) == .orderedSame }
         localSearches.insert(DeviceSearchEntry(query: trimmed), at: 0)
         if localSearches.count > Self.maxSearches { localSearches = Array(localSearches.prefix(Self.maxSearches)) }
-        Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", activeAccountID))
+        Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", storageAccountID))
     }
 
     func removeLocalSearch(at offsets: IndexSet) {
         Self.remove(offsets, from: &localSearches)
-        Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", activeAccountID))
+        Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", storageAccountID))
     }
 
     func clearLocalSearches() {
         localSearches = []
-        Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", activeAccountID))
+        Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", storageAccountID))
         showToast("Cleared device search history", isError: false)
     }
 
@@ -311,7 +336,7 @@ final class AppStore: NSObject, ObservableObject {
     func clearReadHistory() {
         readPostOrder = []
         readPostIDs = []
-        Self.saveJSON(readPostOrder, key: Self.accountKey("read", activeAccountID))
+        Self.saveJSON(readPostOrder, key: Self.accountKey("read", storageAccountID))
         recomputeVisiblePosts()
         showToast("Cleared read history", isError: false)
     }
@@ -323,7 +348,7 @@ final class AppStore: NSObject, ObservableObject {
             readPostOrder.removeFirst(overflow)
         }
         postsReadToday += delta
-        Self.saveJSON(Array(readPostOrder.suffix(Self.maxReadHistory)), key: Self.accountKey("read", activeAccountID))
+        Self.saveJSON(Array(readPostOrder.suffix(Self.maxReadHistory)), key: Self.accountKey("read", storageAccountID))
         persistDailyReadCounter()
         if settings.hideReadPosts { recomputeVisiblePosts() }
     }
@@ -358,7 +383,7 @@ final class AppStore: NSObject, ObservableObject {
             }
             showToast("Added to Read Queue", isError: false)
         }
-        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", activeAccountID))
+        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", storageAccountID))
         scheduleSyncToCounterpart(immediate: false)
     }
 
@@ -371,10 +396,10 @@ final class AppStore: NSObject, ObservableObject {
         let cleanTitle = title.trimmed.isEmpty ? (url.host ?? AppBrand.platformName) : title.trimmed
         return SocialPost(
             id: "web-\(cleanURL.lowercased())",
-            author: activeAccount.label,
-            handle: activeAccount.displaySubtitle,
-            avatarInitials: activeAccount.badgeInitial,
-            avatarColorHex: activeAccount.colorHex,
+            author: activeAccount?.label ?? AppBrand.platformName,
+            handle: activeAccount?.displaySubtitle ?? (url.host ?? AppBrand.platformName),
+            avatarInitials: activeAccount?.badgeInitial ?? String(AppBrand.platformName.prefix(1)).uppercased(),
+            avatarColorHex: activeAccount?.colorHex ?? (AppBrand.platformName == "X" ? "1d9bf0" : "ff4500"),
             community: url.host,
             relativeTime: "now",
             title: cleanTitle,
@@ -394,7 +419,7 @@ final class AppStore: NSObject, ObservableObject {
         }
         queuedPosts.insert(item, at: 0)
         if queuedPosts.count > Self.maxQueue { queuedPosts = Array(queuedPosts.prefix(Self.maxQueue)) }
-        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", activeAccountID))
+        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", storageAccountID))
         scheduleSyncToCounterpart(immediate: true)
         showToast("Sent to Apple Watch Queue", isError: false)
     }
@@ -407,14 +432,14 @@ final class AppStore: NSObject, ObservableObject {
         }
         savedPosts.insert(item, at: 0)
         if savedPosts.count > Self.maxSaved { savedPosts = Array(savedPosts.prefix(Self.maxSaved)) }
-        Self.saveJSON(Array(savedPosts.prefix(Self.maxSaved)), key: Self.accountKey("saved", activeAccountID))
+        Self.saveJSON(Array(savedPosts.prefix(Self.maxSaved)), key: Self.accountKey("saved", storageAccountID))
         scheduleSyncToCounterpart(immediate: false)
         showToast("Saved to Library", isError: false)
     }
 
     func removeQueuedPost(at offsets: IndexSet) {
         Self.remove(offsets, from: &queuedPosts)
-        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", activeAccountID))
+        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", storageAccountID))
         scheduleSyncToCounterpart(immediate: false)
     }
 
@@ -604,7 +629,7 @@ final class AppStore: NSObject, ObservableObject {
             savedPosts.removeAll { $0.id == copy.id }
             savedPosts.insert(copy, at: 0)
             if savedPosts.count > Self.maxSaved { savedPosts = Array(savedPosts.prefix(Self.maxSaved)) }
-            showToast("Saved to \(activeAccount.label)", isError: false)
+            showToast(activeAccount.map { "Saved to \($0.label)" } ?? "Saved to Library", isError: false)
         } else {
             savedPosts.removeAll { $0.id == postID }
             showToast("Removed from Saved", isError: false)
@@ -642,7 +667,10 @@ final class AppStore: NSObject, ObservableObject {
         let replyTarget = replyToAuthor?.trimmed ?? ""
         let isNested = !replyTarget.isEmpty
         let finalText = (isNested && !trimmed.lowercased().hasPrefix(replyTarget.lowercased())) ? "\(replyTarget) \(trimmed)" : trimmed
-        let commentAuthor = activeAccount.handle.trimmed.isEmpty ? activeAccount.label : activeAccount.handle.trimmed
+        let commentAuthor: String = {
+            if let handle = activeAccount?.handle.trimmed, !handle.isEmpty { return handle }
+            return activeAccountDisplayName
+        }()
         let comment = SocialComment(author: commentAuthor, handle: commentAuthor, text: finalText, depth: isNested ? 1 : 0)
 
         mutatePost(id: postID) { p in
@@ -710,10 +738,10 @@ final class AppStore: NSObject, ObservableObject {
             let cleanDest = destination.trimmed
             let localPost = SocialPost(
                 id: isX ? "local-\(UUID().uuidString)" : "t3_local_\(UUID().uuidString)",
-                author: activeAccount.label,
-                handle: activeAccount.handle,
-                avatarInitials: activeAccount.badgeInitial,
-                avatarColorHex: activeAccount.colorHex,
+                author: activeAccountDisplayName,
+                handle: activeAccount?.handle ?? "",
+                avatarInitials: activeAccount?.badgeInitial ?? String(AppBrand.platformName.prefix(1)).uppercased(),
+                avatarColorHex: activeAccount?.colorHex ?? (isX ? "1d9bf0" : "ff4500"),
                 community: isX ? nil : (cleanDest.isEmpty ? "r/reddit" : cleanDest),
                 title: isX ? nil : trimmed,
                 body: isX ? trimmed : "",
@@ -723,7 +751,7 @@ final class AppStore: NSObject, ObservableObject {
             )
             posts.insert(localPost, at: 0)
             scheduleDiskCacheSave(posts)
-            showToast("Posted as \(activeAccount.label)", isError: false)
+            showToast("Posted as \(activeAccountDisplayName)", isError: false)
             return true
         } catch {
             showToast(error.localizedDescription, isError: true)
@@ -764,20 +792,20 @@ final class AppStore: NSObject, ObservableObject {
 
     func clearMediaAndFeedCache() {
         WatchImageCache.shared.clearAll()
-        for acc in accounts {
-            if let url = Self.cacheURL(for: acc.id) { try? FileManager.default.removeItem(at: url) }
+        for id in accounts.map(\.id) + [Self.defaultStorageBucketID] {
+            if let url = Self.cacheURL(for: id) { try? FileManager.default.removeItem(at: url) }
         }
         showToast("Media cache cleared", isError: false)
     }
 
     func resetDefaults() {
         isSwitchingAccount = true
-        for acc in accounts {
-            if let url = Self.cacheURL(for: acc.id) { try? FileManager.default.removeItem(at: url) }
+        for id in accounts.map(\.id) + [Self.defaultStorageBucketID] {
+            if let url = Self.cacheURL(for: id) { try? FileManager.default.removeItem(at: url) }
         }
         settings = WatchQOLSettings()
         accounts = AppBrand.defaultAccounts
-        activeAccountID = accounts[0].id
+        activeAccountID = nil
         channels = AppBrand.defaultChannels
         activeChannel = channels[0]
         savedPosts = []
@@ -793,8 +821,8 @@ final class AppStore: NSObject, ObservableObject {
         posts = []
         isSwitchingAccount = false
 
-        Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", activeAccountID))
-        Self.saveJSON(readPostOrder, key: Self.accountKey("read", activeAccountID))
+        Self.saveJSON(localSearches, key: Self.accountKey("deviceOnly.searches", storageAccountID))
+        Self.saveJSON(readPostOrder, key: Self.accountKey("read", storageAccountID))
         persistDailyReadCounter()
         persistCollections()
         recomputeVisiblePosts()
@@ -813,14 +841,18 @@ final class AppStore: NSObject, ObservableObject {
     private func persistCoreState() {
         Self.saveJSON(settings, key: Self.settingsKey)
         Self.saveJSON(accounts, key: Self.accountsKey)
-        UserDefaults.standard.set(activeAccountID.uuidString, forKey: Self.activeAccountKey)
+        if let activeID = activeAccountID {
+            UserDefaults.standard.set(activeID.uuidString, forKey: Self.activeAccountKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.activeAccountKey)
+        }
         Self.saveJSON(channels, key: Self.channelsKey)
     }
 
     private func persistCollections() {
         scheduleDiskCacheSave(posts)
-        Self.saveJSON(Array(savedPosts.prefix(Self.maxSaved)), key: Self.accountKey("saved", activeAccountID))
-        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", activeAccountID))
+        Self.saveJSON(Array(savedPosts.prefix(Self.maxSaved)), key: Self.accountKey("saved", storageAccountID))
+        Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", storageAccountID))
     }
 
     private func applyAccountSnapshot(_ snapshot: AccountSnapshot) {
@@ -838,25 +870,28 @@ final class AppStore: NSObject, ObservableObject {
         if fromBackup { isSwitchingAccount = true } else { isApplyingRemoteContext = true }
         defer { if fromBackup { isSwitchingAccount = false } else { isApplyingRemoteContext = false } }
 
-        let previousID = activeAccountID
-        if let incomingAccounts = payload.accounts, !incomingAccounts.isEmpty {
+        let previousBucket = storageAccountID
+        if let rawIncoming = payload.accounts {
+            let incomingAccounts = rawIncoming.filter { !Self.isLegacyPlaceholderAccount($0) }
             accounts = incomingAccounts
             if let incomingActive = payload.activeAccountID, accounts.contains(where: { $0.id == incomingActive }) {
                 activeAccountID = incomingActive
-            } else if !accounts.contains(where: { $0.id == activeAccountID }) {
-                activeAccountID = accounts[0].id
+            } else if let current = activeAccountID, accounts.contains(where: { $0.id == current }) {
+                activeAccountID = current
+            } else {
+                activeAccountID = accounts.first?.id
             }
-            if !fromBackup { localSearches = Self.loadLocalSearches(accountID: activeAccountID) }
-            if activeAccountID != previousID {
-                let order = Self.loadReadPostOrder(accountID: activeAccountID)
+            if !fromBackup { localSearches = Self.loadLocalSearches(accountID: storageAccountID) }
+            if storageAccountID != previousBucket {
+                let order = Self.loadReadPostOrder(accountID: storageAccountID)
                 readPostOrder = order
                 readPostIDs = Set(order)
-                if !fromBackup { posts = Self.loadDiskCache(for: activeAccountID) ?? [] }
+                if !fromBackup { posts = Self.loadDiskCache(for: storageAccountID) ?? [] }
             }
         }
 
         settings = payload.settings
-        if let active = accounts.first(where: { $0.id == activeAccountID }) {
+        if let activeID = activeAccountID, let active = accounts.first(where: { $0.id == activeID }) {
             settings.apiToken = active.apiToken
             settings.customFeedURL = active.customFeedURL
         }
@@ -866,20 +901,20 @@ final class AppStore: NSObject, ObservableObject {
         }
         if let incomingQueued = payload.queuedPosts {
             queuedPosts = incomingQueued
-        } else if !fromBackup && activeAccountID != previousID {
-            queuedPosts = Self.loadJSON([SocialPost].self, key: Self.accountKey("queue", activeAccountID)) ?? []
+        } else if !fromBackup && storageAccountID != previousBucket {
+            queuedPosts = Self.loadJSON([SocialPost].self, key: Self.accountKey("queue", storageAccountID)) ?? []
         }
         if let incomingSaved = payload.savedPosts {
             savedPosts = incomingSaved
             let savedIds = Set(incomingSaved.map(\.id))
             for i in posts.indices { posts[i].isBookmarked = savedIds.contains(posts[i].id) }
             for i in queuedPosts.indices { queuedPosts[i].isBookmarked = savedIds.contains(queuedPosts[i].id) }
-        } else if !fromBackup && activeAccountID != previousID {
-            savedPosts = Self.loadJSON([SocialPost].self, key: Self.accountKey("saved", activeAccountID)) ?? []
+        } else if !fromBackup && storageAccountID != previousBucket {
+            savedPosts = Self.loadJSON([SocialPost].self, key: Self.accountKey("saved", storageAccountID)) ?? []
         }
         if payload.savedPosts != nil || payload.queuedPosts != nil {
-            Self.saveJSON(Array(savedPosts.prefix(Self.maxSaved)), key: Self.accountKey("saved", activeAccountID))
-            Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", activeAccountID))
+            Self.saveJSON(Array(savedPosts.prefix(Self.maxSaved)), key: Self.accountKey("saved", storageAccountID))
+            Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", storageAccountID))
         }
         recomputeVisiblePosts()
         persistCoreState()
@@ -954,7 +989,7 @@ final class AppStore: NSObject, ObservableObject {
 
     private func scheduleDiskCacheSave(_ items: [SocialPost]) {
         let snapshot = Array(items.prefix(35))
-        let url = Self.cacheURL(for: activeAccountID)
+        let url = Self.cacheURL(for: storageAccountID)
         diskSaveTask?.cancel()
         diskSaveTask = Task.detached(priority: .utility) {
             guard !Task.isCancelled, let url, let data = try? JSONEncoder().encode(snapshot) else { return }

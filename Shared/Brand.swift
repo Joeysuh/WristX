@@ -16,11 +16,8 @@ enum AppBrand {
     static let apiTokenPlaceholder = "Paste X OAuth 2.0 Bearer token"
     static let apiSetupHint = "Sign in directly to your real X account in the Feed tab ($0). Optional RSS / Atom / JSON Feed URL or X API v2 token enables native card mode."
 
-    static var defaultAccounts: [AccountProfile] {
-        [
-            AccountProfile(label: "X Account", handle: "", colorHex: "1d9bf0", ephemeralWebSession: false)
-        ]
-    }
+    static let defaultAccounts: [AccountProfile] = []
+    static let legacyPlaceholderAccountLabels: Set<String> = ["X Account", "Reddit Account"]
 
     static let defaultChannels: [FeedChannel] = [
         FeedChannel(title: "Home", query: "home", webURLString: "https://x.com/home", symbolName: "house.fill"),

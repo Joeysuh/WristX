@@ -272,10 +272,21 @@ struct WatchRootView: View {
                     showingAccounts = true
                 } label: {
                     HStack(spacing: 8) {
-                        WatchAvatar(text: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 22)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(store.activeAccount.label).font(.footnote.weight(.semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.85)
-                            Text(store.activeAccount.displaySubtitle).font(.system(size: 9.5)).foregroundStyle(Color.secondary).lineLimit(1).minimumScaleFactor(0.85)
+                        if let active = store.activeAccount {
+                            WatchAvatar(text: active.badgeInitial, colorHex: active.colorHex, size: 22)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(active.label).font(.footnote.weight(.semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.85)
+                                Text(active.displaySubtitle).font(.system(size: 9.5)).foregroundStyle(Color.secondary).lineLimit(1).minimumScaleFactor(0.85)
+                            }
+                        } else {
+                            Image(systemName: "person.crop.circle")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(accent)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Sign In & Accounts").font(.footnote.weight(.semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.85)
+                                Text("Live Watch session").font(.system(size: 9.5)).foregroundStyle(Color.secondary).lineLimit(1).minimumScaleFactor(0.85)
+                            }
                         }
                         Spacer(minLength: 2)
                         Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Color.secondary)
@@ -582,10 +593,16 @@ private struct WatchMenuSheet: View {
                 Section("Account & Tools") {
                     Button(action: onOpenAccounts) {
                         HStack(spacing: 7) {
-                            WatchAvatar(text: store.activeAccount.badgeInitial, colorHex: store.activeAccount.colorHex, size: 18)
-                            Text(store.activeAccount.label).font(.footnote.weight(.medium)).lineLimit(1)
-                            Spacer()
-                            Text("Switch").font(.caption2).foregroundStyle(Color.secondary)
+                            if let active = store.activeAccount {
+                                WatchAvatar(text: active.badgeInitial, colorHex: active.colorHex, size: 18)
+                                Text(active.label).font(.footnote.weight(.medium)).lineLimit(1)
+                                Spacer()
+                                Text("Switch").font(.caption2).foregroundStyle(Color.secondary)
+                            } else {
+                                Image(systemName: "person.crop.circle").font(.system(size: 14, weight: .semibold)).foregroundStyle(accent)
+                                Text("Sign In & Accounts").font(.footnote.weight(.medium)).lineLimit(1)
+                                Spacer()
+                            }
                         }
                     }
                     Button(action: onOpenSearch) {
@@ -729,7 +746,7 @@ private struct QuickComposeWatchSheet: View {
                     TextField("Dictate or type...", text: $draft)
                 } footer: {
                     HStack {
-                        Text("As \(store.activeAccount.label)").lineLimit(1).minimumScaleFactor(0.85)
+                        Text(store.activeAccount.map { "As \($0.label)" } ?? "Live \(AppBrand.platformName)").lineLimit(1).minimumScaleFactor(0.85)
                         Spacer()
                         Text("\(remaining)").monospacedDigit().foregroundStyle(remaining < 0 ? Color.red : Color.secondary)
                     }

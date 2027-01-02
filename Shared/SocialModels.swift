@@ -133,12 +133,14 @@ struct WatchQOLSettings: Codable, Equatable {
     var customFeedURL: String = ""
     /// Keeps login cookies in Live Web mode for non-ephemeral accounts.
     var staySignedInWeb: Bool = true
+    /// Automatically opens real X/Reddit in Apple In-App Safari on iPhone launch.
+    var autoOpenSafariOnLaunch: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case viewStyle, textSize, sortOrder, mediaQuality, accentPreset, launchMode
         case autoPlayVideos, mutedByDefault, mediaOnly, hideReposts, hideReadPosts
         case blurSensitiveMedia, hapticsEnabled, mutedKeywords, quickReplies
-        case apiToken, customFeedURL, staySignedInWeb
+        case apiToken, customFeedURL, staySignedInWeb, autoOpenSafariOnLaunch
     }
 
     var resolvedAccent: Color { accentPreset.color }
@@ -168,6 +170,7 @@ extension WatchQOLSettings {
         apiToken = try c.val(.apiToken, "")
         customFeedURL = try c.val(.customFeedURL, "")
         staySignedInWeb = try c.val(.staySignedInWeb, true)
+        autoOpenSafariOnLaunch = try c.val(.autoOpenSafariOnLaunch, true)
     }
 }
 
