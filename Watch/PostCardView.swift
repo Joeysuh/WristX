@@ -20,7 +20,7 @@ struct PostCardView: View {
     @State private var galleryIndex = 0
     @State private var isRevealed = false
 
-    private var isX: Bool { AppBrand.platformName == "X" }
+    private var isX: Bool { AppBrand.isMicroblog }
     private var accent: Color { settings.resolvedAccent }
     private var shouldBlur: Bool { settings.blurSensitiveMedia && post.isSensitive && !isRevealed }
     private var showsMetaBadge: Bool {

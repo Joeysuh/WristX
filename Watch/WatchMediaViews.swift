@@ -221,7 +221,7 @@ struct WatchMetaStrip: View {
     let post: SocialPost
     let accent: Color
     var isQueued = false
-    var isX = AppBrand.platformName == "X"
+    var isX = AppBrand.isMicroblog
     var maxBadges: Int? = 2
 
     private var badges: [Badge] {

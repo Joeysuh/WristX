@@ -67,10 +67,9 @@ final class LiveWebController: ObservableObject {
 
     nonisolated static func hasSignedInCookie(in cookies: [HTTPCookie]) -> Bool {
         let now = Date()
-        let isReddit = AppBrand.platformName == "Reddit"
-        // Reddit sets token_v2 and loid even when logged out; reddit_session is only present when authenticated.
-        let targetNames: Set<String> = isReddit ? ["reddit_session"] : ["auth_token"]
-        let allowedDomains: [String] = isReddit ? ["reddit.com"] : ["x.com", "twitter.com"]
+        let isReddit = !AppBrand.isMicroblog
+        let targetNames: Set<String> = isReddit ? ["jwt", "reddit_session"] : ["auth_token"]
+        let allowedDomains: [String] = isReddit ? ["lemmy.world", "reddit.com"] : ["bsky.app", "x.com", "twitter.com"]
 
         return cookies.contains { cookie in
             guard targetNames.contains(cookie.name) else { return false }

@@ -4,7 +4,6 @@ import WatchKit
 struct WatchRootView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var webLauncher: WatchWebLauncher
-    @Environment(\.scenePhase) private var scenePhase
 
     @State private var visiblePostIDs: Set<String> = []
     @State private var showingMenu = false
@@ -16,7 +15,6 @@ struct WatchRootView: View {
     @State private var showingAddFeed = false
     @State private var selectedPostID: String?
     @State private var zoomGallery: PhotoGalleryItem?
-    @State private var didAutoLaunchWeb = false
     @State private var menuTransitionTask: Task<Void, Never>?
 
     private var accent: Color { store.settings.resolvedAccent }
@@ -24,22 +22,14 @@ struct WatchRootView: View {
     private var activePostID: String? {
         store.visiblePosts.first { visiblePostIDs.contains($0.id) }?.id ?? store.visiblePosts.first?.id
     }
-    private var isPresentingOverlay: Bool {
-        showingMenu || showingAccounts || showingSearch || showingCollections || showingCompose || showingAddFeed || selectedPostID != nil || zoomGallery != nil
-    }
 
     var body: some View {
         NavigationStack {
-            Group {
-                if store.settings.hasLiveNativeSource { nativeFeedList }
-                else { liveLauncherList }
-            }
-            .navigationTitle(store.settings.hasLiveNativeSource ? store.activeChannel.title : AppBrand.appName)
-            .toolbar {
-                if store.settings.hasLiveNativeSource {
+            nativeFeedList
+                .navigationTitle(store.activeChannel.title)
+                .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button {
-                            didAutoLaunchWeb = true
                             WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
                             showingMenu = true
                         } label: {
@@ -48,24 +38,14 @@ struct WatchRootView: View {
                         .accessibilityLabel("Feeds and settings")
                     }
                 }
-            }
-        }
-        // Separate native feed refresh from one-shot cold-start Live Web launch so switching accounts never traps the user.
-        .task(id: store.settings.hasLiveNativeSource) {
-            if store.settings.hasLiveNativeSource { await store.refreshFeed() }
         }
         .task {
-            guard !didAutoLaunchWeb else { return }
-            didAutoLaunchWeb = true
-            guard !store.settings.hasLiveNativeSource, store.settings.launchMode == .liveWeb,
-                  let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) else { return }
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled, scenePhase == .active, !store.settings.hasLiveNativeSource,
-                  store.settings.launchMode == .liveWeb, !webLauncher.isOpening, !isPresentingOverlay else { return }
-            webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+            if store.posts.isEmpty && !store.isLoading {
+                await store.refreshFeed()
+            }
         }
-        .task(id: store.settings.hasLiveNativeSource ? activePostID : nil) {
-            guard store.settings.hasLiveNativeSource, let postID = activePostID, !store.isRead(postID) else { return }
+        .task(id: activePostID) {
+            guard let postID = activePostID, !store.isRead(postID) else { return }
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled else { return }
             store.markAsRead(postID: postID)
@@ -95,7 +75,6 @@ struct WatchRootView: View {
     }
 
     private func presentAfterMenu(_ action: @escaping () -> Void) {
-        didAutoLaunchWeb = true
         WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
         showingMenu = false
         menuTransitionTask?.cancel()
@@ -104,19 +83,6 @@ struct WatchRootView: View {
             guard !Task.isCancelled else { return }
             action()
         }
-    }
-
-    private func openLiveURL(_ raw: String) {
-        didAutoLaunchWeb = true
-        guard let url = URL(string: raw) else { return }
-        webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
-    }
-
-    private func openChannelLive(_ channel: FeedChannel) {
-        didAutoLaunchWeb = true
-        store.activeChannel = channel
-        guard let url = channel.webURL ?? URL(string: AppBrand.primaryWebURLString) else { return }
-        webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
     }
 
     // MARK: - Inline Feedback Banner (Never Overlaps System Clock)
@@ -159,190 +125,7 @@ struct WatchRootView: View {
         }
     }
 
-    // MARK: - Default Mode: Real Signed-In Launcher
-
-    private var liveLauncherList: some View {
-        List {
-            statusBannerSection
-
-            Section {
-                Button { openChannelLive(store.activeChannel) } label: {
-                    HStack(spacing: 8) {
-                        if webLauncher.isOpening { ProgressView().scaleEffect(0.75) }
-                        else { BrandMarkView(size: 16).colorMultiply(accentForeground) }
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Open \(AppBrand.platformName)")
-                                .font(.footnote.weight(.bold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            Text(store.activeChannel.title == "Home" ? "Live signed-in session" : store.activeChannel.title)
-                                .font(.system(size: 9.5))
-                                .opacity(0.85)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                        Spacer(minLength: 2)
-                        Image(systemName: "arrow.up.right").font(.system(size: 10.5, weight: .bold))
-                    }
-                    .foregroundStyle(accentForeground)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(accent))
-                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
-                .listRowBackground(Color.clear)
-
-                HStack(spacing: 6) {
-                    quickActionTile("magnifyingglass", title: "Search") {
-                        didAutoLaunchWeb = true
-                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                        showingSearch = true
-                    }
-                    quickActionTile("person.badge.key.fill", title: "Sign In") {
-                        openLiveURL(AppBrand.loginWebURLString)
-                    }
-                }
-                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
-                .listRowBackground(Color.clear)
-            }
-
-            Section("Pinned Feeds") {
-                ForEach(store.channels) { ch in
-                    Button { openChannelLive(ch) } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: ch.symbolName)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(ch.id == store.activeChannel.id ? accent : Color.white.opacity(0.85))
-                                .frame(width: 18)
-                            Text(ch.title)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(Color.white)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            Spacer(minLength: 2)
-                            Image(systemName: ch.id == store.activeChannel.id ? "checkmark" : "arrow.up.right")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(ch.id == store.activeChannel.id ? accent : Color.secondary)
-                        }
-                    }
-                }
-                .onDelete { store.deleteChannels(at: $0) }
-
-                Button {
-                    didAutoLaunchWeb = true
-                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                    showingAddFeed = true
-                } label: {
-                    Label("Pin Feed", systemImage: "plus.circle.fill").font(.footnote.weight(.medium)).foregroundStyle(accent)
-                }
-            }
-
-            if !store.queuedPosts.isEmpty {
-                Section("Watch Queue (\(store.queuedPosts.count))") {
-                    ForEach(store.queuedPosts.prefix(5)) { item in
-                        Button { openQueuedOrSavedItem(item) } label: {
-                            WatchPostSummaryRow(post: item, accent: accent, showTime: false)
-                        }
-                    }
-                    if store.queuedPosts.count > 5 {
-                        Button {
-                            didAutoLaunchWeb = true
-                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                            collectionsInitialTab = .queue
-                            showingCollections = true
-                        } label: {
-                            Label("View All Queued", systemImage: "clock.fill").font(.caption.weight(.medium)).foregroundStyle(accent)
-                        }
-                    }
-                }
-            }
-
-            Section("Compose") {
-                Button { openLiveURL(AppBrand.composeBlankURLString) } label: {
-                    Label("New Post", systemImage: "square.and.pencil").font(.footnote.weight(.medium))
-                }
-            }
-
-            Section("Account & Settings") {
-                Button {
-                    didAutoLaunchWeb = true
-                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                    showingAccounts = true
-                } label: {
-                    HStack(spacing: 8) {
-                        if let active = store.activeAccount {
-                            WatchAvatar(text: active.badgeInitial, colorHex: active.colorHex, size: 22)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(active.label).font(.footnote.weight(.semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.85)
-                                Text(active.displaySubtitle).font(.system(size: 9.5)).foregroundStyle(Color.secondary).lineLimit(1).minimumScaleFactor(0.85)
-                            }
-                        } else {
-                            Image(systemName: "person.crop.circle")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(accent)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Sign In & Accounts").font(.footnote.weight(.semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.85)
-                                Text("Live Watch session").font(.system(size: 9.5)).foregroundStyle(Color.secondary).lineLimit(1).minimumScaleFactor(0.85)
-                            }
-                        }
-                        Spacer(minLength: 2)
-                        Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Color.secondary)
-                    }
-                }
-
-                if !store.savedPosts.isEmpty || !store.queuedPosts.isEmpty {
-                    Button {
-                        didAutoLaunchWeb = true
-                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                        collectionsInitialTab = store.queuedPosts.isEmpty ? .saved : .queue
-                        showingCollections = true
-                    } label: {
-                        HStack {
-                            Label("Saved & Queue", systemImage: "bookmark.fill").font(.footnote.weight(.medium))
-                            Spacer()
-                            Text("\(store.savedPosts.count + store.queuedPosts.count)").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(Color.secondary)
-                        }
-                    }
-                }
-
-                Button {
-                    didAutoLaunchWeb = true
-                    WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                    showingMenu = true
-                } label: {
-                    Label("Settings & Themes", systemImage: "slider.horizontal.3").font(.footnote.weight(.medium))
-                }
-            }
-        }
-    }
-
-    private func quickActionTile(_ symbol: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 14, weight: .semibold)).foregroundStyle(accent)
-                Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.85)
-            }
-            .frame(maxWidth: .infinity, minHeight: 50)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(WatchPalette.surface))
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func openQueuedOrSavedItem(_ post: SocialPost) {
-        didAutoLaunchWeb = true
-        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-        if post.isWebOnlyItem, let url = post.webURL {
-            webLauncher.open(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
-        } else {
-            selectedPostID = post.id
-        }
-    }
-
-    // MARK: - Optional Native Feed Mode
+    // MARK: - Native Watch Feed
 
     private var nativeFeedList: some View {
         let items = store.visiblePosts
@@ -350,8 +133,9 @@ struct WatchRootView: View {
         return List {
             Section {
                 HStack(spacing: 5) {
-                    headerActionButton(symbol: "safari", title: "Live Web", fg: accentForeground, bg: accent, loading: false) {
-                        openChannelLive(store.activeChannel)
+                    headerActionButton(symbol: "magnifyingglass", title: "Search", fg: accentForeground, bg: accent, loading: false) {
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        showingSearch = true
                     }
                     headerActionButton(symbol: "arrow.clockwise", title: "Refresh", fg: Color.white, bg: WatchPalette.surface, loading: store.isLoading) {
                         WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
@@ -498,12 +282,7 @@ private struct WatchMenuSheet: View {
             List {
                 Section {
                     HStack(spacing: 6) {
-                        menuTile("safari", title: "Live Web", fill: accent, fg: accentForeground) {
-                            if let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
-                                dismiss()
-                                webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
-                            }
-                        }
+                        menuTile("magnifyingglass", title: "Search", fill: accent, fg: accentForeground, action: onOpenSearch)
                         menuTile("square.and.pencil", title: "Compose", fill: WatchPalette.surface, fg: Color.white, action: onOpenCompose)
                     }
                     .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
@@ -522,11 +301,7 @@ private struct WatchMenuSheet: View {
                         Button {
                             store.activeChannel = ch
                             dismiss()
-                            if store.settings.hasLiveNativeSource {
-                                Task { await store.refreshFeed(channel: ch) }
-                            } else if let url = ch.webURL ?? URL(string: AppBrand.primaryWebURLString) {
-                                webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
-                            }
+                            Task { await store.refreshFeed(channel: ch) }
                         } label: {
                             HStack {
                                 Label(ch.title, systemImage: ch.symbolName).font(.footnote.weight(.medium)).lineLimit(1)
@@ -555,26 +330,18 @@ private struct WatchMenuSheet: View {
                     )
                 }
 
-                Section("Session") {
-                    Toggle("Auto-Open Live Web", isOn: Binding(
-                        get: { store.settings.launchMode == .liveWeb },
-                        set: { store.settings.launchMode = $0 ? .liveWeb : .nativeCards }
-                    )).font(.footnote)
-                    Toggle("Stay Signed In", isOn: $store.settings.staySignedInWeb).font(.footnote)
-                    Toggle("Haptics", isOn: $store.settings.hapticsEnabled).font(.footnote)
-                }
-
                 Section("Feed & Playback") {
+                    Toggle("Haptics", isOn: $store.settings.hapticsEnabled).font(.footnote)
                     Picker("Text Size", selection: $store.settings.textSize) {
                         ForEach(FeedTextSize.allCases) { Text($0.label).tag($0) }
                     }.font(.footnote)
-                    if AppBrand.platformName == "Reddit" {
+                    if !AppBrand.isMicroblog {
                         Picker("Sort By", selection: $store.settings.sortOrder) {
                             ForEach(FeedSortOrder.allCases) { Text($0.label).tag($0) }
                         }
                         .font(.footnote)
                         .onChange(of: store.settings.sortOrder) { _, _ in
-                            if store.settings.hasLiveNativeSource { Task { await store.refreshFeed() } }
+                            Task { await store.refreshFeed() }
                         }
                     }
                     Picker("Media Quality", selection: $store.settings.mediaQuality) {
@@ -585,7 +352,7 @@ private struct WatchMenuSheet: View {
                     Toggle("Hide Read", isOn: $store.settings.hideReadPosts).font(.footnote)
                     Toggle("Blur NSFW/Spoiler", isOn: $store.settings.blurSensitiveMedia).font(.footnote)
                     Toggle("Media Only", isOn: $store.settings.mediaOnly).font(.footnote)
-                    if AppBrand.platformName == "X" {
+                    if AppBrand.isMicroblog {
                         Toggle("Hide Reposts", isOn: $store.settings.hideReposts).font(.footnote)
                     }
                 }
@@ -597,10 +364,10 @@ private struct WatchMenuSheet: View {
                                 WatchAvatar(text: active.badgeInitial, colorHex: active.colorHex, size: 18)
                                 Text(active.label).font(.footnote.weight(.medium)).lineLimit(1)
                                 Spacer()
-                                Text("Switch").font(.caption2).foregroundStyle(Color.secondary)
+                                Text(active.isSignedInAccount ? "Synced" : "Switch").font(.caption2).foregroundStyle(active.isSignedInAccount ? Color.green : Color.secondary)
                             } else {
                                 Image(systemName: "person.crop.circle").font(.system(size: 14, weight: .semibold)).foregroundStyle(accent)
-                                Text("Sign In & Accounts").font(.footnote.weight(.medium)).lineLimit(1)
+                                Text("Account Status").font(.footnote.weight(.medium)).lineLimit(1)
                                 Spacer()
                             }
                         }
@@ -608,20 +375,18 @@ private struct WatchMenuSheet: View {
                     Button(action: onOpenSearch) {
                         Label("Watch Search", systemImage: "magnifyingglass").font(.footnote)
                     }
-                    if store.settings.hasLiveNativeSource {
-                        Button {
-                            WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
-                            dismiss()
-                            Task { await store.refreshFeed() }
-                        } label: {
-                            Label("Refresh Feed", systemImage: "arrow.clockwise").font(.caption)
-                        }
-                        Button {
-                            store.markAllRead()
-                            WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
-                        } label: {
-                            Label(store.unreadCount > 0 ? "Mark All Read (\(store.unreadCount))" : "Mark All Read", systemImage: "checkmark.circle").font(.caption)
-                        }
+                    Button {
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        dismiss()
+                        Task { await store.refreshFeed() }
+                    } label: {
+                        Label("Refresh Feed", systemImage: "arrow.clockwise").font(.caption)
+                    }
+                    Button {
+                        store.markAllRead()
+                        WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
+                    } label: {
+                        Label(store.unreadCount > 0 ? "Mark All Read (\(store.unreadCount))" : "Mark All Read", systemImage: "checkmark.circle").font(.caption)
                     }
                     if !store.readPostIDs.isEmpty {
                         Button {
@@ -679,7 +444,6 @@ private struct WatchMenuSheet: View {
 
 private struct PinFeedWatchSheet: View {
     @EnvironmentObject private var store: AppStore
-    @EnvironmentObject private var webLauncher: WatchWebLauncher
     @Environment(\.dismiss) private var dismiss
 
     @State private var input = ""
@@ -696,7 +460,7 @@ private struct PinFeedWatchSheet: View {
                 } footer: { Text(AppBrand.inputHint) }
 
                 WatchPrimaryListButton(
-                    title: store.settings.hasLiveNativeSource ? "Pin & Load" : "Pin & Open Live",
+                    title: "Pin & Load",
                     enabled: parsedChannel != nil,
                     accent: store.settings.resolvedAccent,
                     accentForeground: store.settings.resolvedAccentForeground
@@ -706,11 +470,7 @@ private struct PinFeedWatchSheet: View {
                     store.activeChannel = channel
                     WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
                     dismiss()
-                    if store.settings.hasLiveNativeSource {
-                        Task { await store.refreshFeed(channel: channel) }
-                    } else if let url = channel.webURL {
-                        webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
-                    }
+                    Task { await store.refreshFeed(channel: channel) }
                 }
             }
             .navigationTitle("Pin Feed")
@@ -722,22 +482,21 @@ private struct PinFeedWatchSheet: View {
 
 private struct QuickComposeWatchSheet: View {
     @EnvironmentObject private var store: AppStore
-    @EnvironmentObject private var webLauncher: WatchWebLauncher
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft = ""
     @State private var destination = ""
     @State private var isPosting = false
 
-    private var remaining: Int { (AppBrand.platformName == "X" ? 280 : 300) - draft.count }
+    private var remaining: Int { 300 - draft.count }
     private var canSubmit: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && remaining >= 0 && !isPosting }
 
     var body: some View {
         NavigationStack {
             Form {
-                if AppBrand.platformName == "Reddit" {
+                if !AppBrand.isMicroblog {
                     Section {
-                        TextField("r/subreddit (optional)", text: $destination)
+                        TextField("c/community (e.g. c/technology)", text: $destination)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
@@ -746,28 +505,23 @@ private struct QuickComposeWatchSheet: View {
                     TextField("Dictate or type...", text: $draft)
                 } footer: {
                     HStack {
-                        Text(store.activeAccount.map { "As \($0.label)" } ?? "Live \(AppBrand.platformName)").lineLimit(1).minimumScaleFactor(0.85)
+                        Text(store.activeAccount.map { "As \($0.label)" } ?? "Sign in on iPhone to post").lineLimit(1).minimumScaleFactor(0.85)
                         Spacer()
                         Text("\(remaining)").monospacedDigit().foregroundStyle(remaining < 0 ? Color.red : Color.secondary)
                     }
                 }
                 WatchPrimaryListButton(
-                    title: isPosting ? "Posting..." : (store.settings.hasLiveNativeSource ? "Post Now" : "Open Composer"),
-                    enabled: canSubmit,
+                    title: isPosting ? "Posting..." : "Post Now",
+                    enabled: canSubmit && store.settings.isAuthenticated,
                     accent: store.settings.resolvedAccent,
                     accentForeground: store.settings.resolvedAccentForeground
                 ) {
-                    if store.settings.hasLiveNativeSource {
-                        Task {
-                            isPosting = true
-                            let ok = await store.submitNewPost(text: draft, destination: destination)
-                            isPosting = false
-                            WatchHaptic.play(ok ? .success : .failure, enabled: store.settings.hapticsEnabled)
-                            if ok { dismiss() }
-                        }
-                    } else if let url = AppBrand.composeWebURL(text: draft, destination: destination) {
-                        dismiss()
-                        webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+                    Task {
+                        isPosting = true
+                        let ok = await store.submitNewPost(text: draft, destination: destination)
+                        isPosting = false
+                        WatchHaptic.play(ok ? .success : .failure, enabled: store.settings.hapticsEnabled)
+                        if ok { dismiss() }
                     }
                 }
             }

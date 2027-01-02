@@ -19,26 +19,35 @@ struct WatchAccountSheet: View {
         NavigationStack {
             List {
                 Section {
-                    WatchPrimaryListButton(title: "Sign In on Watch", symbol: "person.badge.key.fill", minHeight: 42, accent: accent, accentForeground: accentForeground) {
-                        if let url = URL(string: AppBrand.loginWebURLString) {
-                            dismiss()
-                            webLauncher.openAfterDismiss(url: url, ephemeral: store.shouldUseEphemeralWebSession, hapticsEnabled: store.settings.hapticsEnabled)
+                    if let active = store.activeAccount, active.isSignedInAccount {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.seal.fill").foregroundStyle(Color.green)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(active.label).font(.footnote.weight(.bold)).foregroundStyle(Color.white).lineLimit(1)
+                                Text("Synced from iPhone").font(.system(size: 10)).foregroundStyle(Color.green)
+                            }
                         }
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Sign In on iPhone", systemImage: "iphone.and.arrow.forward")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(accent)
+                            Text("Sign in once in the iPhone app's Accounts tab. Your login syncs automatically to Watch — no Watch typing needed.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .padding(.vertical, 2)
                     }
-                } footer: {
-                    Text(store.shouldUseEphemeralWebSession
-                         ? "Private session is on (Watch cookies are cleared when closed)."
-                         : "Sign in once on Watch to stay signed in. Apple keeps iPhone Safari and Watch web logins separate.")
                 }
 
                 if !store.accounts.isEmpty {
-                    Section("Saved Profiles") {
+                    Section("Synced Accounts") {
                         ForEach(store.accounts) { account in
                             Button {
                                 WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
                                 store.switchAccount(to: account.id)
                                 dismiss()
-                                if account.hasLiveNativeSource { Task { await store.refreshFeed() } }
+                                Task { await store.refreshFeed() }
                             } label: {
                                 HStack(spacing: 8) {
                                     WatchAvatar(text: account.badgeInitial, colorHex: account.colorHex, size: 24)
@@ -50,7 +59,7 @@ struct WatchAccountSheet: View {
                                             .minimumScaleFactor(0.85)
                                         Text(accountSubtitle(account))
                                             .font(.system(size: 10))
-                                            .foregroundStyle(Color.secondary)
+                                            .foregroundStyle(account.isSignedInAccount ? Color.green : Color.secondary)
                                             .lineLimit(1)
                                             .minimumScaleFactor(0.85)
                                     }
@@ -72,47 +81,17 @@ struct WatchAccountSheet: View {
                 }
 
                 if let active = store.activeAccount {
-                    Section("Active Profile") {
+                    Section("Active Account") {
                         Button {
                             WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
                             accountBeingEdited = active
                         } label: {
-                            Label("Edit \(active.label)", systemImage: "pencil").font(.footnote)
+                            Label("Rename \(active.label)", systemImage: "pencil").font(.footnote)
                         }
-                        Toggle("Private Session", isOn: Binding(
-                            get: { active.ephemeralWebSession },
-                            set: { value in
-                                store.updateActiveAccount(label: active.label, handle: active.handle, colorHex: active.colorHex, ephemeralWebSession: value)
-                            }
-                        ))
-                        .font(.footnote)
                     }
-                }
-
-                Section("Add Profile (Optional)") {
-                    TextField("Profile Name", text: $newLabel).font(.caption)
-                    TextField(AppBrand.platformName == "X" ? "@handle (optional)" : "u/user (optional)", text: $newHandle)
-                        .font(.caption)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Toggle("Private Session", isOn: $newIsPrivateWeb).font(.caption)
-                    Button {
-                        let colorHex = AccountProfile.paletteHexes[store.accounts.count % AccountProfile.paletteHexes.count]
-                        store.addAccount(label: newLabel, handle: newHandle, colorHex: colorHex, ephemeralWebSession: newIsPrivateWeb)
-                        WatchHaptic.play(.success, enabled: store.settings.hapticsEnabled)
-                        newLabel = ""
-                        newHandle = ""
-                        newIsPrivateWeb = false
-                        dismiss()
-                    } label: {
-                        Label("Add & Switch", systemImage: "plus.circle.fill")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(canCreate ? accent : Color.secondary)
-                    }
-                    .disabled(!canCreate)
                 }
             }
-            .navigationTitle("Accounts")
+            .navigationTitle("Account")
             .sheet(item: $accountBeingEdited) { EditAccountWatchSheet(account: $0) }
         }
     }
@@ -144,7 +123,7 @@ private struct EditAccountWatchSheet: View {
             Form {
                 Section("Profile") {
                     TextField("Account Name", text: $label).font(.caption)
-                    TextField(AppBrand.platformName == "X" ? "@handle (optional)" : "u/user (optional)", text: $handle)
+                    TextField(AppBrand.isMicroblog ? "@handle (optional)" : "username (optional)", text: $handle)
                         .font(.caption)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -239,22 +218,13 @@ struct WatchSearchSheet: View {
                         .onSubmit { runPrimarySearch(trimmedQuery) }
 
                     WatchPrimaryListButton(
-                        title: trimmedQuery.isEmpty ? "Browse Live \(AppBrand.platformName)" : "Search Live \(AppBrand.platformName)",
+                        title: isSearching ? "Searching..." : "Search \(AppBrand.platformName)",
                         symbol: "magnifyingglass",
+                        enabled: !trimmedQuery.isEmpty && !isSearching,
                         minHeight: 42,
                         accent: accent,
                         accentForeground: accentForeground
-                    ) { openWebSearch(trimmedQuery) }
-
-                    if !trimmedQuery.isEmpty && store.settings.hasLiveNativeSource {
-                        Button { runNativeSearch(trimmedQuery) } label: {
-                            HStack {
-                                Label("Search Native Feed", systemImage: "text.magnifyingglass").font(.footnote.weight(.medium))
-                                Spacer()
-                                if isSearching { ProgressView().scaleEffect(0.65) }
-                            }
-                        }
-                    }
+                    ) { runNativeSearch(trimmedQuery) }
 
                     if !trimmedQuery.isEmpty {
                         Button { pinQueryAsFeed(trimmedQuery) } label: {
@@ -313,8 +283,8 @@ struct WatchSearchSheet: View {
                     }
 
                     if !displayedMatches.isEmpty {
-                        Section("\(activeFilter == .all ? "Saved & Queued Matches" : activeFilter.rawValue) (\(displayedMatches.count))") {
-                            ForEach(displayedMatches.prefix(12)) { post in
+                        Section("\(activeFilter == .all ? (liveResults.isEmpty ? "Cached Matches" : "Results") : activeFilter.rawValue) (\(displayedMatches.count))") {
+                            ForEach(displayedMatches.prefix(15)) { post in
                                 Button { openMatch(post) } label: {
                                     WatchPostSummaryRow(post: post, accent: accent)
                                 }

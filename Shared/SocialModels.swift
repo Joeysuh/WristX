@@ -34,9 +34,18 @@ enum MediaQualityMode: String, Codable, CaseIterable, Identifiable {
 }
 
 enum WatchLaunchMode: String, Codable, CaseIterable, Identifiable {
-    case liveWeb, nativeCards
+    case nativeCards, liveWeb
     var id: String { rawValue }
-    var label: String { self == .liveWeb ? "Real Live \(AppBrand.platformName)" : "Native Cards (Feed/API)" }
+    var label: String { self == .nativeCards ? "Native Feed (Recommended)" : "Live Web Sheet" }
+}
+
+struct NativeSignInResult {
+    let label: String
+    let handle: String
+    let accessToken: String
+    let refreshToken: String
+    let accountDID: String
+    let instanceHost: String
 }
 
 enum AppAccentPreset: String, Codable, CaseIterable, Identifiable {
@@ -79,27 +88,49 @@ struct AccountProfile: Identifiable, Codable, Equatable, Hashable {
     var handle: String
     var colorHex: String
     var apiToken: String = ""
+    var refreshToken: String = ""
+    var accountDID: String = ""
+    var instanceHost: String = ""
     var customFeedURL: String = ""
     /// Isolates Live Web in an ephemeral session so cookies never persist or mix.
     var ephemeralWebSession: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, handle, colorHex, apiToken, refreshToken, accountDID, instanceHost, customFeedURL, ephemeralWebSession
+    }
 
     var badgeInitial: String {
         let source = handle.trimmed.isEmpty ? label.trimmed : handle.trimmed.replacingOccurrences(of: "u/", with: "").replacingOccurrences(of: "@", with: "")
         return source.first.map { String($0).uppercased() } ?? "A"
     }
 
-    var hasLiveNativeSource: Bool {
-        !apiToken.trimmed.isEmpty || !customFeedURL.trimmed.isEmpty
-    }
+    var isSignedInAccount: Bool { !apiToken.trimmed.isEmpty }
+    var hasLiveNativeSource: Bool { true }
 
     var displaySubtitle: String {
         handle.trimmed.isEmpty ? modeLabel : handle
     }
 
     var modeLabel: String {
+        if !apiToken.trimmed.isEmpty { return "Signed In" }
         if !customFeedURL.trimmed.isEmpty { return "Custom Feed" }
-        if !apiToken.trimmed.isEmpty { return "API Connected" }
-        return ephemeralWebSession ? "Private Session" : "Live Account"
+        return ephemeralWebSession ? "Private" : "Native Feed"
+    }
+}
+
+extension AccountProfile {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.val(.id, UUID())
+        label = try c.val(.label, AppBrand.platformName)
+        handle = try c.val(.handle, "")
+        colorHex = try c.val(.colorHex, AppBrand.isMicroblog ? "1d9bf0" : "ff4500")
+        apiToken = try c.val(.apiToken, "")
+        refreshToken = try c.val(.refreshToken, "")
+        accountDID = try c.val(.accountDID, "")
+        instanceHost = try c.val(.instanceHost, "")
+        customFeedURL = try c.val(.customFeedURL, "")
+        ephemeralWebSession = try c.val(.ephemeralWebSession, false)
     }
 }
 
@@ -117,7 +148,7 @@ struct WatchQOLSettings: Codable, Equatable {
     var sortOrder: FeedSortOrder = .hot
     var mediaQuality: MediaQualityMode = .auto
     var accentPreset: AppAccentPreset = .platform
-    var launchMode: WatchLaunchMode = .liveWeb
+    var launchMode: WatchLaunchMode = .nativeCards
     var autoPlayVideos: Bool = true
     var mutedByDefault: Bool = true
     var mediaOnly: Bool = false
@@ -127,25 +158,32 @@ struct WatchQOLSettings: Codable, Equatable {
     var hapticsEnabled: Bool = true
     var mutedKeywords: [String] = []
     var quickReplies: [String] = WatchQOLSettings.defaultQuickReplies
-    /// Active account's optional official API token (synced from active AccountProfile).
+    /// Active account's auth JWT/token (auto-synced from iPhone to Watch on sign-in).
     var apiToken: String = ""
-    /// Active account's optional free RSS / Atom / JSON Feed 1.1 / SocialPost JSON URL.
+    /// Active account's refresh JWT (used by Bluesky AT Protocol to renew access tokens).
+    var refreshToken: String = ""
+    /// Active account's DID (used by Bluesky AT Protocol writes).
+    var accountDID: String = ""
+    /// Active account's server host (e.g. https://bsky.social or https://lemmy.world).
+    var instanceHost: String = ""
+    /// Active account's optional free RSS / Atom / JSON Feed 1.1 URL.
     var customFeedURL: String = ""
     /// Keeps login cookies in Live Web mode for non-ephemeral accounts.
     var staySignedInWeb: Bool = true
-    /// Automatically opens real X/Reddit in Apple In-App Safari on iPhone launch.
-    var autoOpenSafariOnLaunch: Bool = true
+    /// Optional auto-open of external web Safari view on launch (off by default — native feed displays in-app).
+    var autoOpenSafariOnLaunch: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case viewStyle, textSize, sortOrder, mediaQuality, accentPreset, launchMode
         case autoPlayVideos, mutedByDefault, mediaOnly, hideReposts, hideReadPosts
         case blurSensitiveMedia, hapticsEnabled, mutedKeywords, quickReplies
-        case apiToken, customFeedURL, staySignedInWeb, autoOpenSafariOnLaunch
+        case apiToken, refreshToken, accountDID, instanceHost, customFeedURL, staySignedInWeb, autoOpenSafariOnLaunch
     }
 
     var resolvedAccent: Color { accentPreset.color }
     var resolvedAccentForeground: Color { accentPreset.foregroundOnAccent }
-    var hasLiveNativeSource: Bool { !apiToken.trimmed.isEmpty || !customFeedURL.trimmed.isEmpty }
+    var hasLiveNativeSource: Bool { true }
+    var isAuthenticated: Bool { !apiToken.trimmed.isEmpty }
 }
 
 extension WatchQOLSettings {
@@ -156,7 +194,7 @@ extension WatchQOLSettings {
         sortOrder = try c.val(.sortOrder, .hot)
         mediaQuality = try c.val(.mediaQuality, .auto)
         accentPreset = try c.val(.accentPreset, .platform)
-        launchMode = try c.val(.launchMode, .liveWeb)
+        launchMode = try c.val(.launchMode, .nativeCards)
         autoPlayVideos = try c.val(.autoPlayVideos, true)
         mutedByDefault = try c.val(.mutedByDefault, true)
         mediaOnly = try c.val(.mediaOnly, false)
@@ -168,9 +206,12 @@ extension WatchQOLSettings {
         let replies = try c.val(.quickReplies, Self.defaultQuickReplies)
         quickReplies = replies.isEmpty ? Self.defaultQuickReplies : replies
         apiToken = try c.val(.apiToken, "")
+        refreshToken = try c.val(.refreshToken, "")
+        accountDID = try c.val(.accountDID, "")
+        instanceHost = try c.val(.instanceHost, "")
         customFeedURL = try c.val(.customFeedURL, "")
         staySignedInWeb = try c.val(.staySignedInWeb, true)
-        autoOpenSafariOnLaunch = try c.val(.autoOpenSafariOnLaunch, true)
+        autoOpenSafariOnLaunch = try c.val(.autoOpenSafariOnLaunch, false)
     }
 }
 
@@ -244,13 +285,17 @@ struct SocialPost: Identifiable, Codable, Equatable, Hashable {
     var isBookmarked: Bool = false
     var isRepostItem: Bool = false
     var comments: [SocialComment] = []
+    var remoteCID: String? = nil
+    var viewerLikeURI: String? = nil
+    var viewerRepostURI: String? = nil
+    var sourceKind: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, author, handle, isVerified, avatarInitials, avatarColorHex, community, relativeTime
         case title, body, imageURLString, mediaGalleryURLStrings, videoURLString, videoDurationLabel
         case externalLinkURLString, externalLinkDomain, flairText, isSpoiler, isNSFW, isPinned
         case webURLString, likeCount, commentCount, repostCount, isLiked, isDownvoted, isReposted
-        case isBookmarked, isRepostItem, comments
+        case isBookmarked, isRepostItem, comments, remoteCID, viewerLikeURI, viewerRepostURI, sourceKind
     }
 
     var imageURL: URL? { imageURLString.flatMap(URL.init(string:)) }
@@ -322,6 +367,10 @@ extension SocialPost {
         isBookmarked = try c.val(.isBookmarked, false)
         isRepostItem = try c.val(.isRepostItem, false)
         comments = try c.val(.comments, [])
+        remoteCID = try c.decodeIfPresent(String.self, forKey: .remoteCID)
+        viewerLikeURI = try c.decodeIfPresent(String.self, forKey: .viewerLikeURI)
+        viewerRepostURI = try c.decodeIfPresent(String.self, forKey: .viewerRepostURI)
+        sourceKind = try c.decodeIfPresent(String.self, forKey: .sourceKind)
     }
 }
 

@@ -1,52 +1,117 @@
 import Foundation
 
 enum APIError: LocalizedError {
-    case invalidURL, missingToken, unauthorized, rateLimited, decodingFailed
+    case invalidURL, signInRequired, unauthorized, rateLimited, decodingFailed
     case httpStatus(Int, String)
 
     var errorDescription: String? {
         switch self {
-        case .invalidURL: "Invalid feed URL."
-        case .missingToken: "Add an X API v2 token in the WristX iPhone app."
-        case .unauthorized: "X API token was rejected (401). Check your token in the iPhone app."
-        case .rateLimited: "X API rate limit reached (429). Try again in a moment."
-        case .httpStatus(let code, let detail): "X API error \(code): \(detail)"
-        case .decodingFailed: "Could not read feed response."
+        case .invalidURL: "Invalid Bluesky URL."
+        case .signInRequired: "Sign in with your free Bluesky account in the Accounts tab to like, repost, or reply."
+        case .unauthorized: "Bluesky session expired (401). Sign in again in the Accounts tab."
+        case .rateLimited: "Bluesky rate limit reached (429). Try again in a moment."
+        case .httpStatus(let code, let detail): "Bluesky error \(code): \(detail)"
+        case .decodingFailed: "Could not read Bluesky feed response."
         }
     }
 }
 
 final class FeedAPIClient {
-    private var authUserIdByToken: [String: String] = [:]
-    private var usernameIdCache: [String: String] = [:]
-    private static let excludedHosts: Set<String> = ["twitter.com", "x.com", "t.co"]
+    private static let publicBase = "https://public.api.bsky.app"
+    private static let defaultPDS = "https://bsky.social"
+    private static let hotClassicFeed = "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/hot-classic"
+    private static let excludedHosts: Set<String> = ["bsky.app", "bsky.social"]
+
+    // MARK: - Native Bluesky Sign-In (Synced Automatically from iPhone to Apple Watch)
+
+    func signIn(identifier: String, secret: String, instanceHost: String, totp: String = "") async throws -> NativeSignInResult {
+        let cleanID = identifier.trimmed.replacingOccurrences(of: "@", with: "")
+        let cleanSecret = secret.trimmed
+        guard !cleanID.isEmpty, !cleanSecret.isEmpty else {
+            throw APIError.httpStatus(400, "Enter your Bluesky handle/email and password.")
+        }
+        let host = normalizedHost(instanceHost)
+        guard let url = URL(string: "\(host)/xrpc/com.atproto.server.createSession") else { throw APIError.invalidURL }
+        var body: [String: Any] = ["identifier": cleanID, "password": cleanSecret]
+        if !totp.trimmed.isEmpty { body["authFactorToken"] = totp.trimmed }
+
+        let data = try await send(url: url, method: "POST", token: nil, jsonBody: body)
+        let session = try JSONDecoder().decode(BskySessionResponse.self, from: data)
+        let handle = session.handle.hasPrefix("@") ? session.handle : "@\(session.handle)"
+        return NativeSignInResult(
+            label: handle,
+            handle: handle,
+            accessToken: session.accessJwt,
+            refreshToken: session.refreshJwt,
+            accountDID: session.did,
+            instanceHost: host
+        )
+    }
+
+    func refreshSessionIfNeeded(settings: WatchQOLSettings) async throws -> (accessToken: String, refreshToken: String)? {
+        let refresh = settings.refreshToken.trimmed
+        guard !refresh.isEmpty else { return nil }
+        let host = normalizedHost(settings.instanceHost)
+        guard let url = URL(string: "\(host)/xrpc/com.atproto.server.refreshSession") else { return nil }
+        let data = try await send(url: url, method: "POST", token: refresh)
+        let refreshed = try JSONDecoder().decode(BskySessionResponse.self, from: data)
+        return (refreshed.accessJwt, refreshed.refreshJwt)
+    }
+
+    // MARK: - Native Feeds
 
     func fetchFeed(channel: FeedChannel, settings: WatchQOLSettings, cursor: String? = nil) async throws -> FeedPage {
+        if channel.query.lowercased().hasPrefix("rss:") {
+            let rssURL = String(channel.query.dropFirst(4)).trimmed
+            return FeedPage(posts: try await UniversalFeedParser.fetch(urlString: rssURL), nextCursor: nil)
+        }
         let custom = settings.customFeedURL.trimmed
         if !custom.isEmpty {
             return FeedPage(posts: try await UniversalFeedParser.fetch(urlString: custom), nextCursor: nil)
         }
-        let token = settings.apiToken.trimmed
-        guard !token.isEmpty else { return FeedPage(posts: [], nextCursor: nil) }
 
-        let endpointURL: URL
-        if channel.query.hasPrefix("@") {
-            let uid = try await resolveUserId(username: String(channel.query.dropFirst()), token: token)
-            let extra = cursor.flatMap { $0.isEmpty ? nil : [URLQueryItem(name: "pagination_token", value: $0)] } ?? []
-            endpointURL = try buildTimelineURL(base: "https://api.x.com/2/users/\(uid)/tweets", extra: extra)
-        } else if channel.query == "home" || channel.query == "following" {
-            let meId = try await resolveAuthenticatedUserId(token: token)
-            let extra = cursor.flatMap { $0.isEmpty ? nil : [URLQueryItem(name: "pagination_token", value: $0)] } ?? []
-            endpointURL = try buildTimelineURL(base: "https://api.x.com/2/users/\(meId)/timelines/reverse_chronological", extra: extra)
-        } else {
-            let q = channel.query == "explore" ? "lang:en -is:retweet has:media" : "\(channel.query) -is:retweet"
-            var extra = [URLQueryItem(name: "query", value: q)]
-            if let cursor, !cursor.isEmpty { extra.append(URLQueryItem(name: "next_token", value: cursor)) }
-            endpointURL = try buildTimelineURL(base: "https://api.x.com/2/tweets/search/recent", extra: extra)
+        let token = settings.apiToken.trimmed
+        let host = token.isEmpty ? Self.publicBase : normalizedHost(settings.instanceHost)
+        let q = channel.query.trimmed
+
+        if q == "following" || q == "home" {
+            if !token.isEmpty {
+                var items = [URLQueryItem(name: "limit", value: "25")]
+                if let cursor, !cursor.isEmpty { items.append(URLQueryItem(name: "cursor", value: cursor)) }
+                let url = try buildURL(base: "\(host)/xrpc/app.bsky.feed.getTimeline", query: items)
+                let data = try await send(url: url, method: "GET", token: token)
+                return try decodeFeedResponse(data)
+            } else {
+                return try await fetchGeneratorFeed(uri: Self.hotClassicFeed, host: Self.publicBase, token: nil, cursor: cursor)
+            }
         }
-        let data = try await send(url: endpointURL, method: "GET", token: token)
-        return try decodeTweets(data, quality: settings.mediaQuality)
+
+        if q.lowercased().hasPrefix("at://") {
+            return try await fetchGeneratorFeed(uri: q, host: host, token: token.isEmpty ? nil : token, cursor: cursor)
+        }
+
+        if q.hasPrefix("@") {
+            let actor = String(q.dropFirst()).trimmed
+            var items = [URLQueryItem(name: "actor", value: actor), URLQueryItem(name: "limit", value: "25")]
+            if let cursor, !cursor.isEmpty { items.append(URLQueryItem(name: "cursor", value: cursor)) }
+            let url = try buildURL(base: "\(host)/xrpc/app.bsky.feed.getAuthorFeed", query: items)
+            let data = try await send(url: url, method: "GET", token: token.isEmpty ? nil : token)
+            return try decodeFeedResponse(data)
+        }
+
+        let posts = try await searchPosts(query: q, settings: settings)
+        return FeedPage(posts: posts, nextCursor: nil)
     }
+
+    private func fetchGeneratorFeed(uri: String, host: String, token: String?, cursor: String?) async throws -> FeedPage {
+        var items = [URLQueryItem(name: "feed", value: uri), URLQueryItem(name: "limit", value: "25")]
+        if let cursor, !cursor.isEmpty { items.append(URLQueryItem(name: "cursor", value: cursor)) }
+        let url = try buildURL(base: "\(host)/xrpc/app.bsky.feed.getFeed", query: items)
+        let data = try await send(url: url, method: "GET", token: token)
+        return try decodeFeedResponse(data)
+    }
+
+    // MARK: - Live Search (Works Logged In & Logged Out)
 
     func searchPosts(query: String, settings: WatchQOLSettings) async throws -> [SocialPost] {
         let trimmed = query.trimmed
@@ -55,22 +120,94 @@ final class FeedAPIClient {
         if !custom.isEmpty {
             let needle = trimmed.lowercased()
             return try await UniversalFeedParser.fetch(urlString: custom).filter {
-                "\($0.title ?? "") \($0.body) \($0.author) \($0.handle) \($0.flairText ?? "")".lowercased().contains(needle)
+                "\($0.title ?? "") \($0.body) \($0.author) \($0.handle)".lowercased().contains(needle)
             }
         }
-        let ch = FeedChannel(title: trimmed, query: trimmed, webURLString: AppBrand.searchWebURL(query: trimmed)?.absoluteString ?? AppBrand.primaryWebURLString, symbolName: "magnifyingglass")
-        return try await fetchFeed(channel: ch, settings: settings).posts
+
+        let token = settings.apiToken.trimmed
+        if !token.isEmpty {
+            let host = normalizedHost(settings.instanceHost)
+            let url = try buildURL(
+                base: "\(host)/xrpc/app.bsky.feed.searchPosts",
+                query: [URLQueryItem(name: "q", value: trimmed), URLQueryItem(name: "limit", value: "20")]
+            )
+            let data = try await send(url: url, method: "GET", token: token)
+            let resp = try JSONDecoder().decode(BskySearchPostsResponse.self, from: data)
+            return resp.posts.map { mapPost($0, isRepost: false) }
+        }
+
+        // Logged-out fallback: search public Bluesky handles via searchActorsTypeahead and fetch their latest posts.
+        let cleanActorQuery = trimmed.hasPrefix("@") ? String(trimmed.dropFirst()) : trimmed
+        let actorURL = try buildURL(
+            base: "\(Self.publicBase)/xrpc/app.bsky.actor.searchActorsTypeahead",
+            query: [URLQueryItem(name: "q", value: cleanActorQuery), URLQueryItem(name: "limit", value: "3")]
+        )
+        let actorData = try await send(url: actorURL, method: "GET", token: nil)
+        let actorResp = try JSONDecoder().decode(BskyActorTypeaheadResponse.self, from: actorData)
+        var collected: [SocialPost] = []
+        var seen = Set<String>()
+        for actor in actorResp.actors.prefix(3) {
+            if let feedURL = try? buildURL(
+                base: "\(Self.publicBase)/xrpc/app.bsky.feed.getAuthorFeed",
+                query: [URLQueryItem(name: "actor", value: actor.handle), URLQueryItem(name: "limit", value: "6")]
+            ),
+               let feedData = try? await send(url: feedURL, method: "GET", token: nil),
+               let page = try? decodeFeedResponse(feedData) {
+                for post in page.posts where seen.insert(post.id).inserted {
+                    collected.append(post)
+                }
+            }
+        }
+        return collected
     }
 
+    // MARK: - Live Comments / Replies
+
     func fetchComments(for post: SocialPost, settings: WatchQOLSettings) async throws -> [SocialComment] {
-        guard let token = liveToken(settings, postID: post.id) else { return post.comments }
-        let url = try buildTimelineURL(base: "https://api.x.com/2/tweets/search/recent", extra: [URLQueryItem(name: "query", value: "conversation_id:\(post.id) -is:retweet")])
-        let data = try await send(url: url, method: "GET", token: token)
-        let page = try decodeTweets(data, quality: settings.mediaQuality)
-        return page.posts.filter { $0.id != post.id }.prefix(20).map {
-            SocialComment(id: $0.id, author: $0.author, handle: $0.handle, text: $0.body, relativeTime: $0.relativeTime, score: $0.likeCount)
+        guard post.id.hasPrefix("at://") else { return post.comments }
+        let token = settings.apiToken.trimmed
+        let host = token.isEmpty ? Self.publicBase : normalizedHost(settings.instanceHost)
+        let url = try buildURL(
+            base: "\(host)/xrpc/app.bsky.feed.getPostThread",
+            query: [URLQueryItem(name: "uri", value: post.id), URLQueryItem(name: "depth", value: "3")]
+        )
+        let data = try await send(url: url, method: "GET", token: token.isEmpty ? nil : token)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let thread = root["thread"] as? [String: Any],
+              let replies = thread["replies"] as? [[String: Any]] else { return post.comments }
+
+        var result: [SocialComment] = []
+        func collect(_ items: [[String: Any]], depth: Int) {
+            for item in items where result.count < 24 {
+                guard let p = item["post"] as? [String: Any],
+                      let record = p["record"] as? [String: Any],
+                      let text = record["text"] as? String, !text.trimmed.isEmpty else { continue }
+                let authorObj = p["author"] as? [String: Any]
+                let handle = (authorObj?["handle"] as? String) ?? "bsky"
+                let displayName = (authorObj?["displayName"] as? String)?.trimmed
+                let author = (displayName?.isEmpty == false ? displayName! : handle)
+                let uri = (p["uri"] as? String) ?? UUID().uuidString
+                let createdAt = record["createdAt"] as? String
+                let likes = (p["likeCount"] as? Int) ?? 0
+                result.append(SocialComment(
+                    id: uri,
+                    author: author,
+                    handle: "@\(handle)",
+                    text: text.trimmed,
+                    relativeTime: UniversalFeedParser.relativeTime(iso: createdAt),
+                    score: likes,
+                    depth: min(depth, 2)
+                ))
+                if depth < 2, let nested = item["replies"] as? [[String: Any]] {
+                    collect(nested, depth: depth + 1)
+                }
+            }
         }
+        collect(replies, depth: 0)
+        return result
     }
+
+    // MARK: - Connection Test
 
     func testConnection(settings: WatchQOLSettings) async -> ConnectionTestResult {
         let start = Date()
@@ -86,104 +223,170 @@ final class FeedAPIClient {
             }
         }
         let token = settings.apiToken.trimmed
-        guard !token.isEmpty else {
-            return ConnectionTestResult(ok: false, summary: "Enter an X API v2 token or RSS / Atom / JSON Feed URL first.", latencyMs: 0)
+        if !token.isEmpty {
+            do {
+                let host = normalizedHost(settings.instanceHost)
+                guard let url = URL(string: "\(host)/xrpc/com.atproto.server.getSession") else { throw APIError.invalidURL }
+                let data = try await send(url: url, method: "GET", token: token)
+                let info = try JSONDecoder().decode(BskyGetSessionResponse.self, from: data)
+                let ms = elapsed()
+                return ConnectionTestResult(ok: true, summary: "Signed in as @\(info.handle) (\(ms) ms)", latencyMs: ms)
+            } catch {
+                return ConnectionTestResult(ok: false, summary: error.localizedDescription, latencyMs: elapsed())
+            }
         }
         do {
-            let user = try await fetchUser(path: "me", token: token)
-            authUserIdByToken[token] = user.id
+            let page = try await fetchGeneratorFeed(uri: Self.hotClassicFeed, host: Self.publicBase, token: nil, cursor: nil)
             let ms = elapsed()
-            return ConnectionTestResult(ok: true, summary: "Connected as \(user.username.map { "@\($0)" } ?? "ID \(user.id)") (\(ms) ms)", latencyMs: ms)
+            return ConnectionTestResult(ok: true, summary: "Bluesky Public Feed OK - \(page.posts.count) posts (\(ms) ms)", latencyMs: ms)
         } catch {
-            // App-only Bearer tokens can still read public search/user timelines even if /users/me returns 403
             return ConnectionTestResult(ok: false, summary: error.localizedDescription, latencyMs: elapsed())
         }
     }
 
-    func toggleLike(post: SocialPost, nowLiked: Bool, settings: WatchQOLSettings) async throws {
-        try await toggleUserAction("likes", postID: post.id, active: nowLiked, settings: settings)
+    // MARK: - Authenticated Social Actions (Likes, Reposts, Replies, New Posts)
+
+    func toggleLike(post: SocialPost, nowLiked: Bool, settings: WatchQOLSettings) async throws -> String? {
+        try await toggleRecord(
+            collection: "app.bsky.feed.like",
+            post: post,
+            active: nowLiked,
+            existingRecordURI: post.viewerLikeURI,
+            settings: settings
+        )
     }
 
     func toggleDownvote(post: SocialPost, nowDownvoted: Bool, settings: WatchQOLSettings) async throws {
-        // X does not expose a public downvote API
+        // Bluesky uses Likes/Reposts rather than Downvotes
     }
 
-    func toggleRepost(post: SocialPost, nowReposted: Bool, settings: WatchQOLSettings) async throws {
-        try await toggleUserAction("retweets", postID: post.id, active: nowReposted, settings: settings)
+    func toggleRepost(post: SocialPost, nowReposted: Bool, settings: WatchQOLSettings) async throws -> String? {
+        try await toggleRecord(
+            collection: "app.bsky.feed.repost",
+            post: post,
+            active: nowReposted,
+            existingRecordURI: post.viewerRepostURI,
+            settings: settings
+        )
     }
 
     func toggleBookmark(post: SocialPost, nowBookmarked: Bool, settings: WatchQOLSettings) async throws {
-        try await toggleUserAction("bookmarks", postID: post.id, active: nowBookmarked, settings: settings)
+        // Saved locally & synced to Apple Watch
     }
 
     func sendReply(to post: SocialPost, text: String, settings: WatchQOLSettings) async throws {
-        guard let token = liveToken(settings, postID: post.id),
-              let url = URL(string: "https://api.x.com/2/tweets") else { return }
-        _ = try await send(url: url, method: "POST", token: token, jsonBody: ["text": text, "reply": ["in_reply_to_tweet_id": post.id]])
+        let token = settings.apiToken.trimmed
+        let did = settings.accountDID.trimmed
+        guard !token.isEmpty, !did.isEmpty else { throw APIError.signInRequired }
+        guard post.id.hasPrefix("at://"), let cid = post.remoteCID, !cid.isEmpty else { return }
+
+        let host = normalizedHost(settings.instanceHost)
+        guard let url = URL(string: "\(host)/xrpc/com.atproto.repo.createRecord") else { throw APIError.invalidURL }
+        let ref: [String: String] = ["uri": post.id, "cid": cid]
+        let record: [String: Any] = [
+            "$type": "app.bsky.feed.post",
+            "text": text,
+            "createdAt": Self.isoTimestamp(),
+            "reply": ["root": ref, "parent": ref]
+        ]
+        _ = try await send(url: url, method: "POST", token: token, jsonBody: [
+            "repo": did,
+            "collection": "app.bsky.feed.post",
+            "record": record
+        ])
     }
 
     func createPost(text: String, destination: String, settings: WatchQOLSettings) async throws {
         let token = settings.apiToken.trimmed
-        guard !token.isEmpty, let url = URL(string: "https://api.x.com/2/tweets") else { return }
-        _ = try await send(url: url, method: "POST", token: token, jsonBody: ["text": text])
+        let did = settings.accountDID.trimmed
+        guard !token.isEmpty, !did.isEmpty else { throw APIError.signInRequired }
+        let host = normalizedHost(settings.instanceHost)
+        guard let url = URL(string: "\(host)/xrpc/com.atproto.repo.createRecord") else { throw APIError.invalidURL }
+        let record: [String: Any] = [
+            "$type": "app.bsky.feed.post",
+            "text": text,
+            "createdAt": Self.isoTimestamp()
+        ]
+        _ = try await send(url: url, method: "POST", token: token, jsonBody: [
+            "repo": did,
+            "collection": "app.bsky.feed.post",
+            "record": record
+        ])
     }
 
     // MARK: - Helpers
 
-    private func liveToken(_ settings: WatchQOLSettings, postID: String) -> String? {
+    private func toggleRecord(
+        collection: String,
+        post: SocialPost,
+        active: Bool,
+        existingRecordURI: String?,
+        settings: WatchQOLSettings
+    ) async throws -> String? {
         let token = settings.apiToken.trimmed
-        guard !token.isEmpty, !postID.hasPrefix("web-"), !postID.hasPrefix("local-") else { return nil }
-        return token
+        let did = settings.accountDID.trimmed
+        guard !token.isEmpty, !did.isEmpty else { throw APIError.signInRequired }
+        guard post.id.hasPrefix("at://") else { return nil }
+        let host = normalizedHost(settings.instanceHost)
+
+        if active {
+            guard let cid = post.remoteCID, !cid.isEmpty,
+                  let url = URL(string: "\(host)/xrpc/com.atproto.repo.createRecord") else { return nil }
+            let record: [String: Any] = [
+                "$type": collection,
+                "subject": ["uri": post.id, "cid": cid],
+                "createdAt": Self.isoTimestamp()
+            ]
+            let data = try await send(url: url, method: "POST", token: token, jsonBody: [
+                "repo": did,
+                "collection": collection,
+                "record": record
+            ])
+            return (try? JSONDecoder().decode(BskyCreateRecordResponse.self, from: data))?.uri
+        } else {
+            guard let recordURI = existingRecordURI,
+                  let rkey = recordURI.split(separator: "/").last.map(String.init),
+                  !rkey.isEmpty,
+                  let url = URL(string: "\(host)/xrpc/com.atproto.repo.deleteRecord") else { return nil }
+            _ = try await send(url: url, method: "POST", token: token, jsonBody: [
+                "repo": did,
+                "collection": collection,
+                "rkey": rkey
+            ])
+            return nil
+        }
     }
 
-    private func toggleUserAction(_ resource: String, postID: String, active: Bool, settings: WatchQOLSettings) async throws {
-        guard let token = liveToken(settings, postID: postID) else { return }
-        let meId = try await resolveAuthenticatedUserId(token: token)
-        let path = active ? "https://api.x.com/2/users/\(meId)/\(resource)" : "https://api.x.com/2/users/\(meId)/\(resource)/\(postID)"
-        guard let url = URL(string: path) else { throw APIError.invalidURL }
-        _ = try await send(url: url, method: active ? "POST" : "DELETE", token: token, jsonBody: active ? ["tweet_id": postID] : nil)
+    private func normalizedHost(_ raw: String) -> String {
+        var host = raw.trimmed
+        if host.isEmpty { return Self.defaultPDS }
+        if !host.lowercased().hasPrefix("http://") && !host.lowercased().hasPrefix("https://") {
+            host = "https://\(host)"
+        }
+        while host.hasSuffix("/") { host.removeLast() }
+        return host
     }
 
-    private func buildTimelineURL(base: String, extra: [URLQueryItem]) throws -> URL {
+    private func buildURL(base: String, query: [URLQueryItem]) throws -> URL {
         guard var comps = URLComponents(string: base) else { throw APIError.invalidURL }
-        comps.queryItems = extra + [
-            URLQueryItem(name: "max_results", value: "20"),
-            URLQueryItem(name: "tweet.fields", value: "created_at,public_metrics,attachments,author_id,referenced_tweets,entities,possibly_sensitive"),
-            URLQueryItem(name: "expansions", value: "author_id,attachments.media_keys"),
-            URLQueryItem(name: "user.fields", value: "name,username,verified"),
-            URLQueryItem(name: "media.fields", value: "type,url,preview_image_url,variants,duration_ms")
-        ]
+        comps.queryItems = query
         guard let url = comps.url else { throw APIError.invalidURL }
         return url
     }
 
-    private func fetchUser(path: String, token: String) async throws -> XUserLookupResponse.UserData {
-        guard let url = URL(string: "https://api.x.com/2/users/\(path)") else { throw APIError.invalidURL }
-        let data = try await send(url: url, method: "GET", token: token)
-        return try JSONDecoder().decode(XUserLookupResponse.self, from: data).data
+    private static func isoTimestamp() -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: Date())
     }
 
-    private func resolveAuthenticatedUserId(token: String) async throws -> String {
-        if let cached = authUserIdByToken[token] { return cached }
-        let id = try await fetchUser(path: "me", token: token).id
-        authUserIdByToken[token] = id
-        return id
-    }
-
-    private func resolveUserId(username: String, token: String) async throws -> String {
-        let key = username.lowercased()
-        if let cached = usernameIdCache[key] { return cached }
-        let encoded = username.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? username
-        let id = try await fetchUser(path: "by/username/\(encoded)", token: token).id
-        usernameIdCache[key] = id
-        return id
-    }
-
-    private func send(url: URL, method: String, token: String, jsonBody: [String: Any]? = nil) async throws -> Data {
+    private func send(url: URL, method: String, token: String?, jsonBody: [String: Any]? = nil) async throws -> Data {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 18
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let token, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         if let jsonBody {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
@@ -193,110 +396,180 @@ final class FeedAPIClient {
             if http.statusCode == 401 { throw APIError.unauthorized }
             if http.statusCode == 429 { throw APIError.rateLimited }
             if !(200...299).contains(http.statusCode) {
-                throw APIError.httpStatus(http.statusCode, String(data: data.prefix(140), encoding: .utf8) ?? "Request failed")
+                let message = Self.extractErrorMessage(from: data) ?? "Request failed"
+                throw APIError.httpStatus(http.statusCode, message)
             }
         }
         return data
     }
 
-    private func decodeTweets(_ data: Data, quality: MediaQualityMode) throws -> FeedPage {
-        let resp = try JSONDecoder().decode(XTweetsResponse.self, from: data)
-        let usersById = Dictionary(uniqueKeysWithValues: (resp.includes?.users ?? []).map { ($0.id, $0) })
-        let mediaByKey = Dictionary(uniqueKeysWithValues: (resp.includes?.media ?? []).map { ($0.media_key, $0) })
-        let targetBitrate = quality == .dataSaver ? 350_000 : 650_000
-
-        let posts: [SocialPost] = (resp.data ?? []).map { tweet in
-            let user = tweet.author_id.flatMap { usersById[$0] }
-            let name = (user?.name ?? "X User").unescapingHTMLEntities
-            let username = user?.username ?? "x"
-            let mediaItems = (tweet.attachments?.media_keys ?? []).compactMap { mediaByKey[$0] }
-            let firstVideo = mediaItems.first { $0.type == "video" || $0.type == "animated_gif" }
-            let bestMP4 = (firstVideo?.variants ?? [])
-                .filter { $0.content_type == "video/mp4" && $0.url != nil }
-                .min { abs(($0.bit_rate ?? 450_000) - targetBitrate) < abs(($1.bit_rate ?? 450_000) - targetBitrate) }?
-                .url
-            let photoURLs = mediaItems.compactMap { $0.type == "photo" ? $0.url.flatMap { $0.isEmpty ? nil : $0 } : nil }
-            let imageURL = photoURLs.first ?? firstVideo?.preview_image_url
-            let externalLink = Self.extractExternalLink(from: tweet.entities)
-            var cleanedText = tweet.text.unescapingHTMLEntities.trimmed
-            if imageURL != nil || bestMP4 != nil || externalLink != nil,
-               let range = cleanedText.range(of: #"https://t\.co/[A-Za-z0-9]+$"#, options: .regularExpression) {
-                cleanedText = String(cleanedText[..<range.lowerBound]).trimmed
-            }
-
-            return SocialPost(
-                id: tweet.id,
-                author: name,
-                handle: "@\(username)",
-                isVerified: user?.verified ?? false,
-                avatarInitials: UniversalFeedParser.initials(from: name),
-                avatarColorHex: "1d9bf0",
-                relativeTime: UniversalFeedParser.relativeTime(iso: tweet.created_at),
-                body: cleanedText,
-                imageURLString: imageURL,
-                mediaGalleryURLStrings: photoURLs,
-                videoURLString: bestMP4,
-                videoDurationLabel: firstVideo?.duration_ms.map { UniversalFeedParser.formatDuration(seconds: $0 / 1000) },
-                externalLinkURLString: externalLink?.url,
-                externalLinkDomain: externalLink?.domain,
-                isNSFW: tweet.possibly_sensitive ?? false,
-                webURLString: "https://x.com/\(username)/status/\(tweet.id)",
-                likeCount: tweet.public_metrics?.like_count ?? 0,
-                commentCount: tweet.public_metrics?.reply_count ?? 0,
-                repostCount: tweet.public_metrics?.retweet_count ?? 0,
-                isRepostItem: (tweet.referenced_tweets ?? []).contains { $0.type == "retweeted" }
-            )
+    private static func extractErrorMessage(from data: Data) -> String? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let msg = obj["message"] as? String, !msg.trimmed.isEmpty {
+            return msg.trimmed
         }
-        return FeedPage(posts: posts, nextCursor: resp.meta?.next_token)
+        return String(data: data.prefix(140), encoding: .utf8)?.trimmed
     }
 
-    private static func extractExternalLink(from entities: XTweetsResponse.Tweet.Entities?) -> (url: String, domain: String)? {
-        for item in entities?.urls ?? [] {
-            guard let expanded = item.expanded_url?.trimmed, !expanded.isEmpty,
-                  let parsed = URL(string: expanded),
-                  let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https",
-                  let host = UniversalFeedParser.cleanDomain(from: parsed),
-                  !excludedHosts.contains(host),
-                  !excludedHosts.contains(where: { host.hasSuffix(".\($0)") }) else { continue }
-            return (expanded, host)
+    private func decodeFeedResponse(_ data: Data) throws -> FeedPage {
+        let resp = try JSONDecoder().decode(BskyFeedResponse.self, from: data)
+        var seen = Set<String>()
+        let posts = resp.feed.compactMap { item -> SocialPost? in
+            guard seen.insert(item.post.uri).inserted else { return nil }
+            let isRepost = item.reason?.type?.contains("reasonRepost") == true
+            return mapPost(item.post, isRepost: isRepost)
         }
-        return nil
+        return FeedPage(posts: posts, nextCursor: resp.cursor)
+    }
+
+    private func mapPost(_ p: BskyPostView, isRepost: Bool) -> SocialPost {
+        let handle = p.author.handle
+        let displayName = (p.author.displayName?.trimmed.isEmpty == false) ? p.author.displayName!.trimmed : handle
+        let text = p.record?.text?.trimmed ?? ""
+        let rkey = p.uri.split(separator: "/").last.map(String.init) ?? ""
+        let webURL = rkey.isEmpty ? "https://bsky.app/profile/\(handle)" : "https://bsky.app/profile/\(handle)/post/\(rkey)"
+
+        let media = extractMedia(from: p.embed)
+        let labels = Set((p.labels ?? []).map { $0.val.lowercased() })
+        let isNSFW = !labels.isDisjoint(with: ["porn", "sexual", "nudity", "nsfw", "graphic-media", "gore"])
+
+        return SocialPost(
+            id: p.uri,
+            author: displayName,
+            handle: "@\(handle)",
+            isVerified: false,
+            avatarInitials: UniversalFeedParser.initials(from: displayName),
+            avatarColorHex: "1d9bf0",
+            relativeTime: UniversalFeedParser.relativeTime(iso: p.record?.createdAt ?? p.indexedAt),
+            body: text,
+            imageURLString: media.primaryImage,
+            mediaGalleryURLStrings: media.galleryImages,
+            videoURLString: media.videoURL,
+            videoDurationLabel: media.videoURL != nil ? "Video" : nil,
+            externalLinkURLString: media.externalURL,
+            externalLinkDomain: media.externalDomain,
+            isNSFW: isNSFW,
+            webURLString: webURL,
+            likeCount: p.likeCount ?? 0,
+            commentCount: p.replyCount ?? 0,
+            repostCount: p.repostCount ?? 0,
+            isLiked: p.viewer?.like != nil,
+            isReposted: p.viewer?.repost != nil,
+            isRepostItem: isRepost,
+            remoteCID: p.cid,
+            viewerLikeURI: p.viewer?.like,
+            viewerRepostURI: p.viewer?.repost,
+            sourceKind: "bsky"
+        )
+    }
+
+    private func extractMedia(from embed: BskyEmbedView?) -> (primaryImage: String?, galleryImages: [String], videoURL: String?, externalURL: String?, externalDomain: String?) {
+        guard let embed else { return (nil, [], nil, nil, nil) }
+        let directImages = (embed.images ?? []).compactMap { $0.fullsize ?? $0.thumb }
+        let nestedImages = (embed.media?.images ?? []).compactMap { $0.fullsize ?? $0.thumb }
+        let gallery = directImages.isEmpty ? nestedImages : directImages
+
+        let video = embed.playlist ?? embed.media?.playlist
+        let thumb = embed.thumbnail ?? embed.media?.thumbnail ?? embed.external?.thumb ?? embed.media?.external?.thumb
+        let primaryImage = gallery.first ?? thumb
+
+        let extRaw = embed.external?.uri ?? embed.media?.external?.uri
+        var extURL: String? = nil
+        var extDomain: String? = nil
+        if let extRaw, let parsed = URL(string: extRaw),
+           let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https",
+           let host = UniversalFeedParser.cleanDomain(from: parsed),
+           !Self.excludedHosts.contains(host) {
+            extURL = extRaw
+            extDomain = host
+        }
+        return (primaryImage, gallery, video, extURL, extDomain)
     }
 }
 
-private struct XUserLookupResponse: Decodable {
-    struct UserData: Decodable { let id: String; let username: String? }
-    let data: UserData
+// MARK: - Bluesky AT Protocol Decodables
+
+private struct BskySessionResponse: Decodable {
+    let did: String
+    let handle: String
+    let accessJwt: String
+    let refreshJwt: String
 }
 
-private struct XTweetsResponse: Decodable {
-    struct Meta: Decodable { let next_token: String? }
-    struct Tweet: Decodable {
-        struct Metrics: Decodable { let like_count, reply_count, retweet_count: Int? }
-        struct Attachments: Decodable { let media_keys: [String]? }
-        struct Ref: Decodable { let type: String }
-        struct Entities: Decodable {
-            struct URLEntity: Decodable { let url, expanded_url, display_url: String? }
-            let urls: [URLEntity]?
+private struct BskyGetSessionResponse: Decodable {
+    let did: String
+    let handle: String
+}
+
+private struct BskyCreateRecordResponse: Decodable {
+    let uri: String
+}
+
+private struct BskyActorTypeaheadResponse: Decodable {
+    struct Actor: Decodable { let handle: String }
+    let actors: [Actor]
+}
+
+private struct BskySearchPostsResponse: Decodable {
+    let posts: [BskyPostView]
+}
+
+private struct BskyFeedResponse: Decodable {
+    struct FeedItem: Decodable {
+        struct Reason: Decodable {
+            let type: String?
+            enum CodingKeys: String, CodingKey { case type = "$type" }
         }
-        let id, text: String
-        let author_id, created_at: String?
-        let public_metrics: Metrics?
-        let attachments: Attachments?
-        let referenced_tweets: [Ref]?
-        let entities: Entities?
-        let possibly_sensitive: Bool?
+        let post: BskyPostView
+        let reason: Reason?
     }
-    struct User: Decodable { let id, name, username: String; let verified: Bool? }
-    struct Media: Decodable {
-        struct Variant: Decodable { let bit_rate: Int?; let content_type, url: String? }
-        let media_key, type: String
-        let url, preview_image_url: String?
-        let duration_ms: Int?
-        let variants: [Variant]?
+    let cursor: String?
+    let feed: [FeedItem]
+}
+
+private struct BskyPostView: Decodable {
+    struct Author: Decodable {
+        let did: String?
+        let handle: String
+        let displayName: String?
     }
-    struct Includes: Decodable { let users: [User]?; let media: [Media]? }
-    let data: [Tweet]?
-    let includes: Includes?
-    let meta: Meta?
+    struct Record: Decodable {
+        let text: String?
+        let createdAt: String?
+    }
+    struct Viewer: Decodable {
+        let like: String?
+        let repost: String?
+    }
+    struct Label: Decodable {
+        let val: String
+    }
+    let uri: String
+    let cid: String
+    let author: Author
+    let record: Record?
+    let embed: BskyEmbedView?
+    let replyCount: Int?
+    let repostCount: Int?
+    let likeCount: Int?
+    let indexedAt: String?
+    let viewer: Viewer?
+    let labels: [Label]?
+}
+
+private final class BskyEmbedView: Decodable {
+    struct ImageView: Decodable {
+        let thumb: String?
+        let fullsize: String?
+    }
+    struct ExternalView: Decodable {
+        let uri: String?
+        let title: String?
+        let thumb: String?
+    }
+    let images: [ImageView]?
+    let playlist: String?
+    let thumbnail: String?
+    let external: ExternalView?
+    let media: BskyEmbedView?
 }

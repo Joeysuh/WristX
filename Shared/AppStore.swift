@@ -94,6 +94,9 @@ final class AppStore: NSObject, ObservableObject {
             ?? loadedAccounts.first?.id
         if let activeID = resolvedID, let active = loadedAccounts.first(where: { $0.id == activeID }) {
             loadedSettings.apiToken = active.apiToken
+            loadedSettings.refreshToken = active.refreshToken
+            loadedSettings.accountDID = active.accountDID
+            loadedSettings.instanceHost = active.instanceHost
             loadedSettings.customFeedURL = active.customFeedURL
         }
         let loadedChannels = Self.loadJSON([FeedChannel].self, key: Self.channelsKey).flatMap { $0.isEmpty ? nil : $0 }
@@ -150,13 +153,66 @@ final class AppStore: NSObject, ObservableObject {
         guard !isSwitchingAccount, !isApplyingRemoteContext,
               let activeID = activeAccountID,
               let idx = accounts.firstIndex(where: { $0.id == activeID }) else { return }
-        if accounts[idx].apiToken != settings.apiToken || accounts[idx].customFeedURL != settings.customFeedURL {
+        if accounts[idx].apiToken != settings.apiToken ||
+            accounts[idx].refreshToken != settings.refreshToken ||
+            accounts[idx].accountDID != settings.accountDID ||
+            accounts[idx].instanceHost != settings.instanceHost ||
+            accounts[idx].customFeedURL != settings.customFeedURL {
             accounts[idx].apiToken = settings.apiToken
+            accounts[idx].refreshToken = settings.refreshToken
+            accounts[idx].accountDID = settings.accountDID
+            accounts[idx].instanceHost = settings.instanceHost
             accounts[idx].customFeedURL = settings.customFeedURL
         }
     }
 
-    // MARK: - Optional Multi-Account Switching
+    // MARK: - Native Sign-In & Multi-Account Switching (Auto-Synced to Watch)
+
+    @discardableResult
+    func signInNativeAccount(identifier: String, secret: String, instanceHost: String = AppBrand.defaultInstanceHost, totp: String = "") async throws -> AccountProfile {
+        let result = try await client.signIn(identifier: identifier, secret: secret, instanceHost: instanceHost, totp: totp)
+        let colorHex = AccountProfile.paletteHexes[accounts.count % AccountProfile.paletteHexes.count]
+        if let idx = accounts.firstIndex(where: {
+            $0.handle.caseInsensitiveCompare(result.handle) == .orderedSame &&
+            $0.instanceHost.caseInsensitiveCompare(result.instanceHost) == .orderedSame
+        }) {
+            accounts[idx].label = result.label
+            accounts[idx].apiToken = result.accessToken
+            accounts[idx].refreshToken = result.refreshToken
+            accounts[idx].accountDID = result.accountDID
+            accounts[idx].instanceHost = result.instanceHost
+            let updated = accounts[idx]
+            if activeAccountID == updated.id {
+                isSwitchingAccount = true
+                settings.apiToken = updated.apiToken
+                settings.refreshToken = updated.refreshToken
+                settings.accountDID = updated.accountDID
+                settings.instanceHost = updated.instanceHost
+                isSwitchingAccount = false
+                persistAndSync(immediate: true)
+            } else {
+                switchAccount(to: updated.id)
+            }
+            showToast("Signed in as \(updated.label) · Synced to Watch", isError: false)
+            await refreshFeed()
+            return updated
+        } else {
+            let profile = AccountProfile(
+                label: result.label,
+                handle: result.handle,
+                colorHex: colorHex,
+                apiToken: result.accessToken,
+                refreshToken: result.refreshToken,
+                accountDID: result.accountDID,
+                instanceHost: result.instanceHost
+            )
+            accounts.append(profile)
+            switchAccount(to: profile.id)
+            showToast("Signed in as \(profile.label) · Synced to Watch", isError: false)
+            await refreshFeed()
+            return profile
+        }
+    }
 
     func switchAccount(to id: UUID?) {
         guard id != activeAccountID else { return }
@@ -168,6 +224,9 @@ final class AppStore: NSObject, ObservableObject {
 
         activeAccountID = target?.id
         settings.apiToken = target?.apiToken ?? ""
+        settings.refreshToken = target?.refreshToken ?? ""
+        settings.accountDID = target?.accountDID ?? ""
+        settings.instanceHost = target?.instanceHost ?? ""
         settings.customFeedURL = target?.customFeedURL ?? ""
         nextCursor = nil
         hasMorePages = false
@@ -301,9 +360,10 @@ final class AppStore: NSObject, ObservableObject {
         let trimmed = query.trimmed
         guard !trimmed.isEmpty else { return [] }
         recordLocalSearch(trimmed)
-        guard settings.hasLiveNativeSource else { return searchCachedPosts(query: trimmed) }
         do {
-            let results = try await client.searchPosts(query: trimmed, settings: settings)
+            let results = try await withTokenRefresh { current in
+                try await client.searchPosts(query: trimmed, settings: current)
+            }
             return results.isEmpty ? searchCachedPosts(query: trimmed) : results
         } catch {
             showToast(error.localizedDescription, isError: true)
@@ -399,7 +459,7 @@ final class AppStore: NSObject, ObservableObject {
             author: activeAccount?.label ?? AppBrand.platformName,
             handle: activeAccount?.displaySubtitle ?? (url.host ?? AppBrand.platformName),
             avatarInitials: activeAccount?.badgeInitial ?? String(AppBrand.platformName.prefix(1)).uppercased(),
-            avatarColorHex: activeAccount?.colorHex ?? (AppBrand.platformName == "X" ? "1d9bf0" : "ff4500"),
+            avatarColorHex: activeAccount?.colorHex ?? (AppBrand.isMicroblog ? "1d9bf0" : "ff4500"),
             community: url.host,
             relativeTime: "now",
             title: cleanTitle,
@@ -443,23 +503,39 @@ final class AppStore: NSObject, ObservableObject {
         scheduleSyncToCounterpart(immediate: false)
     }
 
-    // MARK: - Feed & Pagination
+    // MARK: - Token Auto-Refresh & Feed Pagination
+
+    private func withTokenRefresh<T>(_ work: (WatchQOLSettings) async throws -> T) async throws -> T {
+        do {
+            return try await work(settings)
+        } catch APIError.unauthorized where !settings.refreshToken.trimmed.isEmpty {
+            if let renewed = try? await client.refreshSessionIfNeeded(settings: settings) {
+                isSwitchingAccount = true
+                settings.apiToken = renewed.accessToken
+                settings.refreshToken = renewed.refreshToken
+                if let activeID = activeAccountID, let idx = accounts.firstIndex(where: { $0.id == activeID }) {
+                    accounts[idx].apiToken = renewed.accessToken
+                    accounts[idx].refreshToken = renewed.refreshToken
+                }
+                isSwitchingAccount = false
+                persistAndSync(immediate: true)
+                return try await work(settings)
+            }
+            throw APIError.unauthorized
+        }
+    }
 
     func refreshFeed(channel: FeedChannel? = nil) async {
         if let channel { activeChannel = channel }
-        guard settings.hasLiveNativeSource else {
-            posts = []
-            nextCursor = nil
-            hasMorePages = false
-            return
-        }
         isLoading = true
         nextCursor = nil
         hasMorePages = false
         defer { isLoading = false }
 
         do {
-            let page = try await client.fetchFeed(channel: activeChannel, settings: settings)
+            let page = try await withTokenRefresh { current in
+                try await client.fetchFeed(channel: activeChannel, settings: current)
+            }
             let savedIds = Set(savedPosts.map(\.id))
             posts = page.posts.map { var p = $0; p.isBookmarked = savedIds.contains(p.id); return p }
             nextCursor = page.nextCursor
@@ -478,7 +554,9 @@ final class AppStore: NSObject, ObservableObject {
         defer { isLoadingMore = false }
 
         do {
-            let page = try await client.fetchFeed(channel: activeChannel, settings: settings, cursor: cursor)
+            let page = try await withTokenRefresh { current in
+                try await client.fetchFeed(channel: activeChannel, settings: current, cursor: cursor)
+            }
             let existingIds = Set(posts.map(\.id))
             let savedIds = Set(savedPosts.map(\.id))
             let fresh = page.posts.compactMap { item -> SocialPost? in
@@ -499,11 +577,13 @@ final class AppStore: NSObject, ObservableObject {
     }
 
     func loadComments(for postID: String) async {
-        guard settings.hasLiveNativeSource, let target = findPost(id: postID) else { return }
+        guard let target = findPost(id: postID) else { return }
         loadingCommentsForPostID = postID
         defer { if loadingCommentsForPostID == postID { loadingCommentsForPostID = nil } }
 
-        guard let loaded = try? await client.fetchComments(for: target, settings: settings), !loaded.isEmpty else { return }
+        guard let loaded = try? await withTokenRefresh({ current in
+            try await client.fetchComments(for: target, settings: current)
+        }), !loaded.isEmpty else { return }
         mutatePost(id: postID) { p in
             let loadedIds = Set(loaded.map(\.id))
             p.comments = p.comments.filter { !loadedIds.contains($0.id) && $0.relativeTime == "now" } + loaded
@@ -543,14 +623,16 @@ final class AppStore: NSObject, ObservableObject {
         postID: String,
         apply: (inout SocialPost) -> Void,
         rollback: @escaping (inout SocialPost) -> Void,
-        remote: @escaping (SocialPost) async throws -> Void
+        remote: @escaping (SocialPost, WatchQOLSettings) async throws -> Void
     ) {
         mutatePost(id: postID, apply)
         guard let updated = findPost(id: postID) else { return }
         persistCollections()
         Task {
             do {
-                try await remote(updated)
+                try await withTokenRefresh { current in
+                    try await remote(updated, current)
+                }
             } catch {
                 mutatePost(id: postID, rollback)
                 persistCollections()
@@ -576,8 +658,12 @@ final class AppStore: NSObject, ObservableObject {
                 p.isLiked = before.isLiked
                 p.isDownvoted = before.isDownvoted
                 p.likeCount = before.likeCount
+                p.viewerLikeURI = before.viewerLikeURI
             },
-            remote: { [client, settings] in try await client.toggleLike(post: $0, nowLiked: $0.isLiked, settings: settings) }
+            remote: { [weak self, client] post, current in
+                let newURI = try await client.toggleLike(post: post, nowLiked: post.isLiked, settings: current)
+                self?.mutatePost(id: postID) { $0.viewerLikeURI = post.isLiked ? newURI : nil }
+            }
         )
     }
 
@@ -599,12 +685,14 @@ final class AppStore: NSObject, ObservableObject {
                 p.isDownvoted = before.isDownvoted
                 p.likeCount = before.likeCount
             },
-            remote: { [client, settings] in try await client.toggleDownvote(post: $0, nowDownvoted: $0.isDownvoted, settings: settings) }
+            remote: { [client] post, current in
+                try await client.toggleDownvote(post: post, nowDownvoted: post.isDownvoted, settings: current)
+            }
         )
     }
 
     func toggleRepost(postID: String) {
-        guard AppBrand.platformName == "X", let before = findPost(id: postID) else { return }
+        guard AppBrand.isMicroblog, let before = findPost(id: postID) else { return }
         performOptimisticUpdate(
             postID: postID,
             apply: { p in
@@ -614,8 +702,12 @@ final class AppStore: NSObject, ObservableObject {
             rollback: { p in
                 p.isReposted = before.isReposted
                 p.repostCount = before.repostCount
+                p.viewerRepostURI = before.viewerRepostURI
             },
-            remote: { [client, settings] in try await client.toggleRepost(post: $0, nowReposted: $0.isReposted, settings: settings) }
+            remote: { [weak self, client] post, current in
+                let newURI = try await client.toggleRepost(post: post, nowReposted: post.isReposted, settings: current)
+                self?.mutatePost(id: postID) { $0.viewerRepostURI = post.isReposted ? newURI : nil }
+            }
         )
     }
 
@@ -687,7 +779,9 @@ final class AppStore: NSObject, ObservableObject {
         persistCollections()
 
         do {
-            try await client.sendReply(to: targetPost, text: finalText, settings: settings)
+            try await withTokenRefresh { current in
+                try await client.sendReply(to: targetPost, text: finalText, settings: current)
+            }
             return true
         } catch {
             mutatePost(id: postID) { p in
@@ -733,18 +827,20 @@ final class AppStore: NSObject, ObservableObject {
         let trimmed = text.trimmed
         guard !trimmed.isEmpty else { return false }
         do {
-            try await client.createPost(text: trimmed, destination: destination, settings: settings)
-            let isX = AppBrand.platformName == "X"
+            try await withTokenRefresh { current in
+                try await client.createPost(text: trimmed, destination: destination, settings: current)
+            }
+            let isMicro = AppBrand.isMicroblog
             let cleanDest = destination.trimmed
             let localPost = SocialPost(
-                id: isX ? "local-\(UUID().uuidString)" : "t3_local_\(UUID().uuidString)",
+                id: isMicro ? "local-\(UUID().uuidString)" : "lemmy_local_\(UUID().uuidString)",
                 author: activeAccountDisplayName,
                 handle: activeAccount?.handle ?? "",
                 avatarInitials: activeAccount?.badgeInitial ?? String(AppBrand.platformName.prefix(1)).uppercased(),
-                avatarColorHex: activeAccount?.colorHex ?? (isX ? "1d9bf0" : "ff4500"),
-                community: isX ? nil : (cleanDest.isEmpty ? "r/reddit" : cleanDest),
-                title: isX ? nil : trimmed,
-                body: isX ? trimmed : "",
+                avatarColorHex: activeAccount?.colorHex ?? (isMicro ? "1d9bf0" : "ff4500"),
+                community: isMicro ? nil : (cleanDest.isEmpty ? "c/technology" : cleanDest),
+                title: isMicro ? nil : trimmed,
+                body: isMicro ? trimmed : "",
                 webURLString: AppBrand.primaryWebURLString,
                 likeCount: 1,
                 isLiked: true
@@ -871,6 +967,7 @@ final class AppStore: NSObject, ObservableObject {
         defer { if fromBackup { isSwitchingAccount = false } else { isApplyingRemoteContext = false } }
 
         let previousBucket = storageAccountID
+        let previousToken = settings.apiToken
         if let rawIncoming = payload.accounts {
             let incomingAccounts = rawIncoming.filter { !Self.isLegacyPlaceholderAccount($0) }
             accounts = incomingAccounts
@@ -893,6 +990,9 @@ final class AppStore: NSObject, ObservableObject {
         settings = payload.settings
         if let activeID = activeAccountID, let active = accounts.first(where: { $0.id == activeID }) {
             settings.apiToken = active.apiToken
+            settings.refreshToken = active.refreshToken
+            settings.accountDID = active.accountDID
+            settings.instanceHost = active.instanceHost
             settings.customFeedURL = active.customFeedURL
         }
         if !payload.channels.isEmpty {
@@ -918,7 +1018,13 @@ final class AppStore: NSObject, ObservableObject {
         }
         recomputeVisiblePosts()
         persistCoreState()
-        if !fromBackup { syncStatus = "Synced" }
+        if !fromBackup {
+            syncStatus = "Synced"
+            // If iPhone just pushed a fresh real account login to Watch, automatically refresh the feed!
+            if settings.apiToken != previousToken && !settings.apiToken.trimmed.isEmpty {
+                Task { await self.refreshFeed() }
+            }
+        }
     }
 
     private func scheduleSyncToCounterpart(immediate: Bool) {

@@ -134,7 +134,7 @@ enum UniversalFeedParser {
 
         let author = cleanAuthor(authorRaw, fallback: feedTitle)
         let extURL = externalURL.trimmed.isEmpty ? webURL : externalURL.trimmed
-        let isReddit = AppBrand.platformName == "Reddit"
+        let isReddit = !AppBrand.isMicroblog
         return SocialPost(
             id: id.trimmed.isEmpty ? webURL : id.trimmed,
             author: author,

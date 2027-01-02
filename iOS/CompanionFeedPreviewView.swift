@@ -1,10 +1,15 @@
+import AVKit
 import SwiftUI
 import UIKit
 
 enum CompanionFeedSurface: String, CaseIterable {
+    case cards
     case safari
     case isolated
-    case cards
+}
+
+private struct SelectedPostRef: Identifiable {
+    let id: String
 }
 
 struct CompanionFeedPreviewView: View {
@@ -17,17 +22,17 @@ struct CompanionFeedPreviewView: View {
     @Binding var feedSurface: CompanionFeedSurface
     let sessionResetNonce: Int
     var onOpenInSafari: (URL) -> Void
+    var onShowSignIn: () -> Void = {}
     var onOpenStudio: () -> Void = {}
     var onOpenAccounts: () -> Void = {}
     var onSwitchAccount: (UUID) -> Void = { _ in }
 
     @State private var quickLinkInput = ""
+    @State private var activeCommentPost: SelectedPostRef?
+    @State private var showingComposeSheet = false
 
     private var theme: AccentTheme { AccentTheme(preset: store.settings.accentPreset, scheme: colorScheme) }
-    private var resolvedSurface: CompanionFeedSurface {
-        if feedSurface == .cards && !store.settings.hasLiveNativeSource { return .safari }
-        return feedSurface
-    }
+    private var resolvedSurface: CompanionFeedSurface { feedSurface }
     private var isShowingSafariHub: Bool { resolvedSurface == .safari }
     private var isShowingIsolated: Bool { resolvedSurface == .isolated }
     private var isShowingCards: Bool { resolvedSurface == .cards }
@@ -74,22 +79,24 @@ struct CompanionFeedPreviewView: View {
                 }
                 if !isShowingSafariHub {
                     channelStrip.background(Color(.systemBackground))
-                    if isShowingIsolated && !webController.isSignedIn {
+                    if isShowingCards && !store.settings.isAuthenticated {
+                        nativeSignInPromptBanner
+                    } else if isShowingIsolated && !webController.isSignedIn {
                         safariSignInBanner
                     }
                     Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
                 }
 
                 switch resolvedSurface {
+                case .cards:
+                    nativeCardsContent
                 case .safari:
                     safariHubContent
                 case .isolated:
                     liveWebContent
-                case .cards:
-                    nativeCardsContent
                 }
             }
-            .background(isShowingSafariHub ? Color(.systemGroupedBackground) : Color(.systemBackground))
+            .background(isShowingIsolated ? Color(.systemBackground) : Color(.systemGroupedBackground))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { leadingToolbarControls }
@@ -101,6 +108,17 @@ struct CompanionFeedPreviewView: View {
                     webController.dismissPopup(session.webView)
                 }
             }
+            .sheet(item: $activeCommentPost) { ref in
+                CompanionCommentsSheet(postID: ref.id, theme: theme, onOpenURL: onOpenInSafari)
+            }
+            .sheet(isPresented: $showingComposeSheet) {
+                CompanionComposeSheet(theme: theme)
+            }
+            .task {
+                if isShowingCards && store.posts.isEmpty && !store.isLoading {
+                    await store.refreshFeed()
+                }
+            }
             .onAppear {
                 if isShowingIsolated { webController.checkAuthCookies() }
             }
@@ -108,14 +126,11 @@ struct CompanionFeedPreviewView: View {
                 if phase == .active && isShowingIsolated { webController.checkAuthCookies() }
             }
             .onChange(of: feedSurface) { _, newSurface in
-                if newSurface == .cards && store.settings.hasLiveNativeSource && store.posts.isEmpty && !store.isLoading {
+                if newSurface == .cards && store.posts.isEmpty && !store.isLoading {
                     Task { await store.refreshFeed() }
                 } else if newSurface == .isolated {
                     webController.checkAuthCookies()
                 }
-            }
-            .onChange(of: store.settings.hasLiveNativeSource) { _, hasSource in
-                if !hasSource && feedSurface == .cards { feedSurface = .safari }
             }
         }
     }
@@ -139,7 +154,7 @@ struct CompanionFeedPreviewView: View {
             } label: {
                 ZStack {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(AppBrand.platformName == "X" ? Color.black : AppBrand.accentColor)
+                        .fill(AppBrand.isMicroblog ? Color.black : AppBrand.accentColor)
                         .frame(width: 24, height: 24)
                         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
                     BrandMarkView(size: 13)
@@ -151,7 +166,12 @@ struct CompanionFeedPreviewView: View {
             if isShowingIsolated && webController.canGoBack {
                 toolbarIcon("chevron.left", width: 22, label: "Back") { webController.goBack() }
             }
-            if isShowingIsolated {
+            if isShowingCards {
+                toolbarIcon("arrow.clockwise", width: 22, label: "Refresh Feed") {
+                    Task { await store.refreshFeed() }
+                }
+                .disabled(store.isLoading)
+            } else if isShowingIsolated {
                 toolbarIcon("arrow.clockwise", width: 22, label: "Reload Page") { webController.reload() }
             }
         }
@@ -159,19 +179,13 @@ struct CompanionFeedPreviewView: View {
 
     private var modeToggle: some View {
         HStack(spacing: 2) {
-            modeChip("Safari", active: isShowingSafariHub) {
+            modeChip("Feed", active: isShowingCards) {
+                haptic()
+                withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .cards }
+            }
+            modeChip("Web", active: isShowingSafariHub) {
                 haptic()
                 withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .safari }
-            }
-            modeChip("Isolated", active: isShowingIsolated) {
-                haptic()
-                withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .isolated }
-            }
-            if store.settings.hasLiveNativeSource {
-                modeChip("Cards", active: isShowingCards) {
-                    haptic()
-                    withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .cards }
-                }
             }
         }
         .padding(2)
@@ -183,7 +197,7 @@ struct CompanionFeedPreviewView: View {
         Button(action: action) {
             Text(title)
                 .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(Capsule().fill(active ? theme.pillFill : Color.clear))
                 .foregroundStyle(active ? theme.pillForeground : Color.secondary)
@@ -193,7 +207,11 @@ struct CompanionFeedPreviewView: View {
 
     private var trailingToolbarControls: some View {
         HStack(spacing: 5) {
-            if isShowingIsolated {
+            if isShowingCards && store.settings.isAuthenticated {
+                toolbarIcon("square.and.pencil", width: 24, tint: theme.tint, label: "New Post") {
+                    showingComposeSheet = true
+                }
+            } else if isShowingIsolated {
                 toolbarIcon(
                     isCurrentPageQueued ? "clock.badge.checkmark.fill" : "applewatch.and.arrow.forward",
                     width: 24,
@@ -219,6 +237,29 @@ struct CompanionFeedPreviewView: View {
         }
     }
 
+    private var nativeSignInPromptBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "applewatch.radiowaves.left.and.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.tint)
+            Text("Sign in once to sync your real \(AppBrand.platformName) account to Watch")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                haptic()
+                onShowSignIn()
+            } label: {
+                TagPill.accent("Sign In", theme: theme)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemGroupedBackground).opacity(0.85))
+    }
+
     private func toolbarIcon(
         _ systemImage: String,
         width: CGFloat,
@@ -242,7 +283,7 @@ struct CompanionFeedPreviewView: View {
     private var activeAccountMenu: some View {
         Menu {
             if !store.accounts.isEmpty {
-                Section("Profiles") {
+                Section("Accounts") {
                     ForEach(store.accounts) { account in
                         Button {
                             haptic()
@@ -260,14 +301,14 @@ struct CompanionFeedPreviewView: View {
             }
             Button {
                 haptic()
-                openLoginInSafari()
+                onShowSignIn()
             } label: {
-                Label("Sign In (In-App Safari)", systemImage: "safari.fill")
+                Label("Sign In to \(AppBrand.platformName)", systemImage: "person.crop.circle.badge.checkmark")
             }
             Button(action: onOpenAccounts) {
                 Label("Accounts & Search", systemImage: "person.2.circle")
             }
-            if isShowingCards && AppBrand.platformName == "Reddit" {
+            if isShowingCards && !AppBrand.isMicroblog {
                 Menu {
                     ForEach(FeedSortOrder.allCases) { order in
                         Button {
@@ -290,7 +331,7 @@ struct CompanionFeedPreviewView: View {
                 HStack(spacing: 3) {
                     AvatarBadge(initials: active.badgeInitial, colorHex: active.colorHex, size: 22)
                         .overlay(alignment: .bottomTrailing) {
-                            if webController.isSignedIn {
+                            if active.isSignedInAccount {
                                 Circle()
                                     .fill(Color.green)
                                     .frame(width: 8, height: 8)
@@ -317,7 +358,7 @@ struct CompanionFeedPreviewView: View {
         .accessibilityLabel(store.activeAccount.map { "Account menu, \($0.label)" } ?? "Sign in and account menu")
     }
 
-    // MARK: - Default Surface: Apple In-App Safari Hub (Full Google, Apple, Passkey & Password Sign-In)
+    // MARK: - Optional Web / Safari Hub
 
     private var safariHubContent: some View {
         ScrollView {
@@ -338,7 +379,7 @@ struct CompanionFeedPreviewView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(AppBrand.platformName == "X" ? Color.black : AppBrand.accentColor)
+                        .fill(AppBrand.isMicroblog ? Color.black : AppBrand.accentColor)
                         .frame(width: 46, height: 46)
                         .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
                     BrandMarkView(size: 24)
@@ -347,16 +388,16 @@ struct CompanionFeedPreviewView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(AppBrand.appName).font(.title3.weight(.bold))
-                        TagPill(text: "Live Safari", systemImage: "checkmark.shield.fill", tint: .green)
+                        TagPill(text: "Open Web", systemImage: "safari.fill", tint: theme.tint)
                     }
-                    Text(store.settings.autoOpenSafariOnLaunch ? "Auto-opens \(AppBrand.platformName) on launch" : "Tap below to open \(AppBrand.platformName)")
+                    Text("Open \(AppBrand.platformName) in Apple In-App Safari")
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
                 }
                 Spacer(minLength: 0)
             }
 
-            Text("Sign in once on iPhone and once on Apple Watch. Google, Apple, Passkeys, iCloud Keychain, and passwords all work natively.")
+            Text("Need full web settings or profile management? Launch \(AppBrand.platformName) in Safari anytime, or switch back to Feed for the native app experience.")
                 .font(.subheadline)
                 .foregroundStyle(Color.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -370,7 +411,7 @@ struct CompanionFeedPreviewView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "safari.fill").font(.subheadline.weight(.semibold))
-                        Text("Open \(store.activeChannel.title)").font(.subheadline.weight(.bold))
+                        Text("Open \(store.activeChannel.title) on Web").font(.subheadline.weight(.bold))
                         Spacer()
                         Image(systemName: "arrow.up.right").font(.caption.weight(.bold))
                     }
@@ -384,13 +425,13 @@ struct CompanionFeedPreviewView: View {
 
                 Button {
                     haptic()
-                    openLoginInSafari()
+                    onShowSignIn()
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "person.crop.circle.badge.checkmark").font(.subheadline.weight(.semibold))
-                        Text("Sign In to \(AppBrand.platformName)").font(.subheadline.weight(.semibold))
+                        Text("Sign In & Sync to Apple Watch").font(.subheadline.weight(.semibold))
                         Spacer()
-                        Image(systemName: "arrow.up.right").font(.caption.weight(.semibold)).foregroundStyle(Color.secondary)
+                        Image(systemName: "applewatch").font(.caption.weight(.semibold)).foregroundStyle(Color.secondary)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
@@ -407,7 +448,7 @@ struct CompanionFeedPreviewView: View {
     private var pinnedFeedsCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(AppBrand.platformName == "Reddit" ? "Pinned Subreddits" : "Pinned X Feeds")
+                Text(AppBrand.isMicroblog ? "Pinned Feeds" : "Pinned Communities & HN")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Button {
@@ -713,10 +754,15 @@ struct CompanionFeedPreviewView: View {
                     emptyFeedCard.padding(.horizontal, 16).padding(.top, 16)
                 } else {
                     ForEach(Array(store.visiblePosts.enumerated()), id: \.element.id) { index, post in
-                        CompanionPostCard(post: post, theme: theme)
-                            .padding(.horizontal, 16)
-                            .padding(.top, index == 0 ? 12 : 0)
-                            .onAppear { store.prefetchMedia(around: index) }
+                        CompanionPostCard(
+                            post: post,
+                            theme: theme,
+                            onOpenComments: { activeCommentPost = SelectedPostRef(id: post.id) },
+                            onOpenURL: onOpenInSafari
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.top, index == 0 ? 12 : 0)
+                        .onAppear { store.prefetchMedia(around: index) }
                     }
                     if store.hasMorePages {
                         loadMoreButton.padding(.horizontal, 16).padding(.top, 2)
@@ -896,6 +942,8 @@ private struct CompanionPostCard: View {
     @ObservedObject private var speech = SpeechManager.shared
     let post: SocialPost
     let theme: AccentTheme
+    var onOpenComments: () -> Void = {}
+    var onOpenURL: (URL) -> Void = { _ in }
 
     @State private var isExpanded = false
     @State private var revealedSensitive = false
@@ -920,18 +968,21 @@ private struct CompanionPostCard: View {
             .padding(.top, 15)
             .padding(.bottom, 12)
 
-            if !post.allImageURLs.isEmpty {
+            if let videoURL = post.videoURL, !shouldConceal {
+                CompanionInlineVideoView(
+                    url: videoURL,
+                    posterURL: post.imageURL,
+                    autoPlay: store.settings.autoPlayVideos,
+                    mutedByDefault: store.settings.mutedByDefault
+                )
+            } else if !post.allImageURLs.isEmpty {
                 mediaGallery
-            } else if post.videoURL != nil, let url = post.webURL {
-                linkRow(url: url, icon: "play.circle.fill", iconFont: .title3, title: "Video Attachment", subtitle: post.videoDurationLabel ?? "Open link", markRead: false)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
             }
 
             if let extURL = post.externalLinkURL {
                 linkRow(url: extURL, icon: "link", iconFont: .caption.weight(.semibold), title: post.externalLinkDomain ?? extURL.host ?? extURL.absoluteString, subtitle: nil, markRead: true)
                     .padding(.horizontal, 16)
-                    .padding(.top, post.allImageURLs.isEmpty ? 0 : 12)
+                    .padding(.top, (post.allImageURLs.isEmpty && post.videoURL == nil) ? 0 : 12)
                     .padding(.bottom, 10)
             }
 
@@ -1095,7 +1146,11 @@ private struct CompanionPostCard: View {
     }
 
     private func linkRow(url: URL, icon: String, iconFont: Font, title: String, subtitle: String?, markRead: Bool) -> some View {
-        Link(destination: url) {
+        Button {
+            Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
+            if markRead { store.markAsRead(postID: post.id) }
+            onOpenURL(url)
+        } label: {
             HStack(spacing: subtitle == nil ? 7 : 10) {
                 Image(systemName: icon).font(iconFont).foregroundStyle(theme.tint)
                 VStack(alignment: .leading, spacing: 1) {
@@ -1112,19 +1167,19 @@ private struct CompanionPostCard: View {
             .padding(.vertical, subtitle == nil ? 8.5 : 10)
             .background(RoundedRectangle(cornerRadius: subtitle == nil ? 11 : 12, style: .continuous).fill(Color(.tertiarySystemFill)))
         }
-        .simultaneousGesture(TapGesture().onEnded { if markRead { store.markAsRead(postID: post.id) } })
+        .buttonStyle(.plain)
     }
 
     private var actionBar: some View {
-        let isReddit = AppBrand.platformName == "Reddit"
+        let isCommunity = !AppBrand.isMicroblog
         return HStack(spacing: 4) {
             metricButton(
-                isReddit ? "arrow.up" : (post.isLiked ? "heart.fill" : "heart"),
+                isCommunity ? "arrow.up" : (post.isLiked ? "heart.fill" : "heart"),
                 count: post.likeCount,
-                tint: post.isLiked ? (isReddit ? Color.orange : Color.pink) : Color.secondary
+                tint: post.isLiked ? (isCommunity ? Color.orange : Color.pink) : Color.secondary
             ) { act(.light) { store.toggleLike(postID: post.id) } }
 
-            if isReddit {
+            if isCommunity {
                 Button { act(.light) { store.toggleDownvote(postID: post.id) } } label: {
                     Image(systemName: "arrow.down")
                         .font(.subheadline.weight(.semibold))
@@ -1137,6 +1192,10 @@ private struct CompanionPostCard: View {
                 metricButton("arrow.2.squarepath", count: post.repostCount > 0 ? post.repostCount : nil, tint: post.isReposted ? Color.green : Color.secondary) {
                     act(.light) { store.toggleRepost(postID: post.id) }
                 }
+            }
+
+            metricButton("bubble.left", count: post.commentCount, tint: Color.secondary) {
+                act(.light) { onOpenComments() }
             }
 
             Spacer(minLength: 4)
@@ -1205,5 +1264,245 @@ private struct CompanionPostCard: View {
         Haptics.fire(haptic, enabled: store.settings.hapticsEnabled)
         work()
         store.markAsRead(postID: post.id)
+    }
+}
+
+// MARK: - Inline Muted Auto-Playing Video (iOS Feed)
+
+private struct CompanionInlineVideoView: View {
+    let url: URL
+    let posterURL: URL?
+    let autoPlay: Bool
+    let mutedByDefault: Bool
+
+    @State private var player: AVPlayer?
+    @State private var isMuted: Bool
+
+    init(url: URL, posterURL: URL?, autoPlay: Bool, mutedByDefault: Bool) {
+        self.url = url
+        self.posterURL = posterURL
+        self.autoPlay = autoPlay
+        self.mutedByDefault = mutedByDefault
+        _isMuted = State(initialValue: mutedByDefault)
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            if let player {
+                VideoPlayer(player: player)
+                    .frame(height: 250)
+            } else {
+                ZStack {
+                    Color(.tertiarySystemFill)
+                    if let posterURL {
+                        CachedAsyncImage(url: posterURL, maxPixelSize: 960, contentMode: .fill)
+                    }
+                    ProgressView()
+                }
+                .frame(height: 250)
+                .clipped()
+            }
+
+            Button {
+                isMuted.toggle()
+                player?.isMuted = isMuted
+            } label: {
+                Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(8)
+                    .background(Circle().fill(Color.black.opacity(0.65)))
+            }
+            .buttonStyle(.plain)
+            .padding(10)
+            .accessibilityLabel(isMuted ? "Unmute video" : "Mute video")
+        }
+        .onAppear {
+            guard player == nil else {
+                if autoPlay { player?.play() }
+                return
+            }
+            let item = AVPlayerItem(url: url)
+            let p = AVPlayer(playerItem: item)
+            p.isMuted = isMuted
+            p.actionAtItemEnd = .none
+            player = p
+            if autoPlay { p.play() }
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+}
+
+// MARK: - Native Comments & Reply Sheet (iOS)
+
+struct CompanionCommentsSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    let postID: String
+    let theme: AccentTheme
+    var onOpenURL: (URL) -> Void = { _ in }
+
+    @State private var replyText = ""
+    @State private var isSending = false
+
+    private var post: SocialPost? { store.findPost(id: postID) }
+    private var canReply: Bool { !replyText.trimmed.isEmpty && !isSending }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let post {
+                    List {
+                        Section {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("\(post.author) · \(post.community ?? post.handle) · \(post.relativeTime)")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                                if let title = post.title, !title.isEmpty {
+                                    Text(title).font(.headline)
+                                }
+                                if !post.body.isEmpty && post.body != post.title {
+                                    Text(post.body).font(.subheadline).foregroundStyle(Color.primary)
+                                }
+                                if let url = post.webURL {
+                                    Button {
+                                        onOpenURL(url)
+                                    } label: {
+                                        Label("Open Original Post", systemImage: "safari").font(.caption.weight(.semibold)).foregroundStyle(theme.tint)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .padding(.top, 2)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+
+                        Section("Reply") {
+                            HStack(spacing: 8) {
+                                TextField(store.settings.isAuthenticated ? "Write a reply..." : "Sign in on Accounts tab to reply...", text: $replyText, axis: .vertical)
+                                    .lineLimit(1...4)
+                                Button {
+                                    Task { await sendReply(for: post) }
+                                } label: {
+                                    if isSending { ProgressView().controlSize(.small) }
+                                    else { TagPill.accent("Send", theme: theme) }
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(!canReply)
+                            }
+                        }
+
+                        Section("Comments (\(post.comments.count))") {
+                            if store.loadingCommentsForPostID == post.id && post.comments.isEmpty {
+                                HStack { Spacer(); ProgressView(); Spacer() }
+                            } else if post.comments.isEmpty {
+                                Text("No comments loaded yet.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color.secondary)
+                            } else {
+                                ForEach(post.comments) { comment in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(comment.author).font(.caption.weight(.semibold))
+                                            Text("· \(comment.relativeTime)").font(.caption2).foregroundStyle(Color.secondary)
+                                            Spacer()
+                                            if comment.score > 0 {
+                                                Text("\(SocialPost.formatCount(comment.score))").font(.caption2).foregroundStyle(Color.secondary)
+                                            }
+                                        }
+                                        Text(comment.text).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    .padding(.leading, CGFloat(comment.depth) * 14)
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
+                    .task(id: post.id) {
+                        await store.loadComments(for: post.id)
+                    }
+                } else {
+                    ContentUnavailableView("Post Unavailable", systemImage: "text.bubble")
+                }
+            }
+            .navigationTitle("Thread")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.foregroundStyle(theme.tint)
+                }
+            }
+        }
+    }
+
+    private func sendReply(for post: SocialPost) async {
+        let text = replyText.trimmed
+        guard !text.isEmpty else { return }
+        isSending = true
+        let ok = await store.addComment(postID: post.id, text: text)
+        isSending = false
+        if ok { replyText = "" }
+    }
+}
+
+// MARK: - Native Compose Post Sheet (iOS)
+
+private struct CompanionComposeSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let theme: AccentTheme
+
+    @State private var draft = ""
+    @State private var destination = ""
+    @State private var isPosting = false
+
+    private var remaining: Int { 300 - draft.count }
+    private var canSubmit: Bool { !draft.trimmed.isEmpty && remaining >= 0 && !isPosting }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !AppBrand.isMicroblog {
+                    Section("Community") {
+                        TextField("c/technology", text: $destination)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+                Section {
+                    TextEditor(text: $draft)
+                        .frame(minHeight: 120)
+                } header: {
+                    Text(store.activeAccount.map { "Posting as \($0.label)" } ?? "New Post")
+                } footer: {
+                    HStack {
+                        Text("Posts directly to \(AppBrand.platformName)")
+                        Spacer()
+                        Text("\(remaining)").monospacedDigit().foregroundStyle(remaining < 0 ? Color.red : Color.secondary)
+                    }
+                }
+            }
+            .navigationTitle("New Post")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isPosting ? "Posting..." : "Post") {
+                        Task {
+                            isPosting = true
+                            let ok = await store.submitNewPost(text: draft, destination: destination)
+                            isPosting = false
+                            if ok { dismiss() }
+                        }
+                    }
+                    .disabled(!canSubmit)
+                    .foregroundStyle(theme.tint)
+                }
+            }
+        }
     }
 }

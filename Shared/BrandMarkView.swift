@@ -5,7 +5,7 @@ struct BrandMarkView: View {
     var size: CGFloat = 14
 
     var body: some View {
-        if AppBrand.platformName == "X" {
+        if AppBrand.isMicroblog {
             XMarkShape()
                 .fill(Color.white, style: FillStyle(eoFill: true))
                 .frame(width: size, height: size)

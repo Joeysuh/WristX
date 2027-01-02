@@ -16,7 +16,7 @@ struct PostDetailWatchView: View {
     @State private var isSensitiveRevealed = false
     @State private var collapsedCommentIDs: Set<String> = []
 
-    private var isX: Bool { AppBrand.platformName == "X" }
+    private var isX: Bool { AppBrand.isMicroblog }
     private var accent: Color { store.settings.resolvedAccent }
     private var accentForeground: Color { store.settings.resolvedAccentForeground }
     private var post: SocialPost? { store.findPost(id: postID) }
