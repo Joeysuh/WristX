@@ -1,0 +1,61 @@
+{
+  "name": "WristApps (WristX & WristReddit)",
+  "identifier": "com.joeysuh.wristapps",
+  "subtitle": "Real signed-in X & Reddit for Apple Watch and iPhone",
+  "description": "Official BariStore / AltStore source for WristX and WristReddit. Add once for 1-tap installs and automatic Update All whenever a new version ships.",
+  "iconURL": "https://raw.githubusercontent.com/Joeysuh/WristX/main/iOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+  "website": "https://github.com/Joeysuh/WristX",
+  "tintColor": "1D9BF0",
+  "apps": [
+    {
+      "name": "WristX",
+      "bundleIdentifier": "com.wristx.app",
+      "developerName": "Joeysuh",
+      "subtitle": "Real signed-in X for Apple Watch & iPhone",
+      "localizedDescription": "100% free ($0) Apple Watch + iPhone client for X. Zero filler, real per-account isolated sessions on iPhone, 1-tap Send to Watch Queue, and native Digital Crown scrolling built for 42mm-49mm Apple Watch.",
+      "iconURL": "https://raw.githubusercontent.com/Joeysuh/WristX/main/iOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "tintColor": "1D9BF0",
+      "category": "social",
+      "versions": [
+        {
+          "version": "5.0.0",
+          "buildVersion": "8",
+          "date": "2027-01-02T04:21:29Z",
+          "localizedDescription": "v5.0.0: 100% real signed-in X accounts with zero filler, isolated per-account WKWebView sessions on iPhone, OAuth popup support, 1-tap Send to Watch Queue, and ground-up 42mm Apple Watch Digital Crown & click overhaul.",
+          "downloadURL": "https://github.com/Joeysuh/WristX/releases/download/latest/WristX.ipa",
+          "size": 1826450,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    },
+    {
+      "name": "WristReddit",
+      "bundleIdentifier": "com.wristreddit.app",
+      "developerName": "Joeysuh",
+      "subtitle": "Real signed-in Reddit for Apple Watch & iPhone",
+      "localizedDescription": "100% free ($0) Apple Watch + iPhone client for Reddit. Zero filler, real per-account isolated sessions on iPhone, 1-tap Send to Watch Queue, and native Digital Crown scrolling built for 42mm-49mm Apple Watch.",
+      "iconURL": "https://raw.githubusercontent.com/Joeysuh/WristReddit/main/iOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "tintColor": "FF4500",
+      "category": "social",
+      "versions": [
+        {
+          "version": "5.0.0",
+          "buildVersion": "8",
+          "date": "2027-01-02T04:21:48Z",
+          "localizedDescription": "v5.0.0: 100% real signed-in Reddit accounts with zero filler, isolated per-account WKWebView sessions on iPhone, OAuth popup support, 1-tap Send to Watch Queue, and ground-up 42mm Apple Watch Digital Crown & click overhaul.",
+          "downloadURL": "https://github.com/Joeysuh/WristReddit/releases/download/latest/WristReddit.ipa",
+          "size": 1849993,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ]
+}
