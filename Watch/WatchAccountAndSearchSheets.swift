@@ -19,12 +19,20 @@ struct WatchAccountSheet: View {
         NavigationStack {
             List {
                 Section {
-                    if let active = store.activeAccount, active.isSignedInAccount {
+                    if let active = store.activeAccount, (active.isSignedInAccount || store.isWebSignedIn) {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.seal.fill").foregroundStyle(Color.green)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(active.label).font(.footnote.weight(.bold)).foregroundStyle(Color.white).lineLimit(1)
-                                Text("Synced from iPhone").font(.system(size: 10)).foregroundStyle(Color.green)
+                                Text(active.handle.trimmed.isEmpty ? "Synced from iPhone" : "\(active.handle) · Synced").font(.system(size: 10)).foregroundStyle(Color.green).lineLimit(1)
+                            }
+                        }
+                    } else if store.isWebSignedIn {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.seal.fill").foregroundStyle(Color.green)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(AppBrand.platformName).font(.footnote.weight(.bold)).foregroundStyle(Color.white).lineLimit(1)
+                                Text("Signed in on iPhone").font(.system(size: 10)).foregroundStyle(Color.green)
                             }
                         }
                     } else {
@@ -32,11 +40,21 @@ struct WatchAccountSheet: View {
                             Label("Sign In on iPhone", systemImage: "iphone.and.arrow.forward")
                                 .font(.footnote.weight(.semibold))
                                 .foregroundStyle(accent)
-                            Text("Sign in once in the iPhone app's Accounts tab. Your login syncs automatically to Watch — no Watch typing needed.")
+                            Text("Open \(AppBrand.appName) on iPhone and sign in to \(AppBrand.platformName). Your feed syncs here automatically — no Watch typing needed.")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(Color.secondary)
                         }
                         .padding(.vertical, 2)
+                    }
+
+                    Button {
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        dismiss()
+                        Task { await store.refreshFeed() }
+                    } label: {
+                        Label("Sync Feed from iPhone", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(accent)
                     }
                 }
 

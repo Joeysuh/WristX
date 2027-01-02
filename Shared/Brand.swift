@@ -3,67 +3,71 @@ import SwiftUI
 
 enum AppBrand {
     static let appName = "WristX"
-    static let platformName = "Bluesky"
+    static let platformName = "X"
     static let isMicroblog = true
-    static let storagePrefix = "wristx.v6"
+    static let storagePrefix = "wristx.v7"
     static let callbackScheme = "wristx"
-    static let primaryWebURLString = "https://bsky.app"
-    static let loginWebURLString = "https://bsky.app"
-    static let composeBlankURLString = "https://bsky.app"
-    static let defaultInstanceHost = "https://bsky.social"
-    static let supportsTOTP = false
+    static let primaryWebURLString = "https://x.com/home"
+    static let loginWebURLString = "https://x.com/i/flow/login"
+    static let composeBlankURLString = "https://x.com/compose/post"
     static let accentColor = Color(red: 0.11, green: 0.61, blue: 0.94)
-    static let inputPlaceholder = "@handle.bsky.social, #topic, or RSS URL"
-    static let inputHint = "e.g. @bsky.app, @nasa.bsky.social, #applewatch, or RSS URL"
-    static let loginIdentifierLabel = "Handle or Email (e.g. you.bsky.social)"
-    static let loginSecretLabel = "App Password or Password"
-    static let loginHelpNote = "Sign in once with your free Bluesky account. Your session syncs automatically to Apple Watch for Following, Likes, Reposts, Replies, and Search."
-    static let apiTokenTitle = "Bluesky Access Token (Auto-filled on Sign In)"
-    static let apiTokenPlaceholder = "Optional manual token"
-    static let apiSetupHint = "Browse real Bluesky feeds immediately ($0, no sign-in required). Sign in on the Accounts tab for your Following feed, Likes, Reposts, and Replies on both iPhone and Apple Watch — or paste any RSS / Atom / JSON Feed URL."
+    static let inputPlaceholder = "@handle, #topic, search, or RSS URL"
+    static let inputHint = "e.g. @elonmusk, #applewatch, AI news, or RSS URL"
+    static let apiTokenTitle = "Optional RSS / Custom Feed Token"
+    static let apiTokenPlaceholder = "Optional bearer token"
+    static let apiSetupHint = "Sign in to X on the Feed tab — your real For You, Following, and pinned X feeds sync automatically to Apple Watch. You can also add any RSS / Atom / JSON feed URL."
 
     static let defaultAccounts: [AccountProfile] = []
     static let legacyPlaceholderAccountLabels: Set<String> = ["X Account", "Reddit Account"]
 
     static let defaultChannels: [FeedChannel] = [
         FeedChannel(
-            title: "Discover",
-            query: "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot",
-            webURLString: "https://bsky.app/profile/bsky.app/feed/whats-hot",
+            title: "For You",
+            query: "x:foryou",
+            webURLString: "https://x.com/home",
             symbolName: "sparkles"
         ),
         FeedChannel(
             title: "Following",
-            query: "following",
-            webURLString: "https://bsky.app",
+            query: "x:following",
+            webURLString: "https://x.com/home",
             symbolName: "house.fill"
         ),
         FeedChannel(
-            title: "News",
-            query: "at://did:plc:kkf4naxqmweop7dv4l2iqqf5/app.bsky.feed.generator/verified-news",
-            webURLString: "https://bsky.app/profile/aendra.com/feed/verified-news",
-            symbolName: "newspaper.fill"
+            title: "Explore",
+            query: "x:explore",
+            webURLString: "https://x.com/explore",
+            symbolName: "flame.fill"
         ),
         FeedChannel(
-            title: "Science",
-            query: "at://did:plc:jfhpnnst6flqway4eaeqzj2a/app.bsky.feed.generator/for-science",
-            webURLString: "https://bsky.app/profile/bossett.social/feed/for-science",
-            symbolName: "atom"
+            title: "Notifications",
+            query: "x:notifications",
+            webURLString: "https://x.com/notifications",
+            symbolName: "bell.fill"
         ),
         FeedChannel(
-            title: "Art",
-            query: "at://did:plc:y7crv2yh74s7qhmtx3mvbgv5/app.bsky.feed.generator/art-new",
-            webURLString: "https://bsky.app/profile/bsky.art/feed/art-new",
-            symbolName: "paintpalette.fill"
+            title: "Bookmarks",
+            query: "x:bookmarks",
+            webURLString: "https://x.com/i/bookmarks",
+            symbolName: "bookmark.fill"
         )
     ]
 
     static func searchWebURL(query: String) -> URL? {
         let trimmed = query.trimmed
-        guard !trimmed.isEmpty else { return URL(string: "https://bsky.app/search") }
-        var comps = URLComponents(string: "https://bsky.app/search")
-        comps?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
+        guard !trimmed.isEmpty else { return URL(string: "https://x.com/explore") }
+        var comps = URLComponents(string: "https://x.com/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: trimmed),
+            URLQueryItem(name: "src", value: "typed_query"),
+            URLQueryItem(name: "f", value: "live")
+        ]
         return comps?.url
+    }
+
+    static func webURL(for channel: FeedChannel, sortOrder: FeedSortOrder) -> URL? {
+        if channel.query.hasPrefix("rss:") { return nil }
+        return channel.webURL ?? URL(string: primaryWebURLString)
     }
 
     static func parseChannelInput(_ raw: String) -> FeedChannel? {
@@ -71,18 +75,24 @@ enum AppBrand {
         guard !trimmed.isEmpty else { return nil }
         if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
             guard let url = URL(string: trimmed), let host = url.host else { return nil }
+            let lowerHost = host.lowercased()
+            if lowerHost == "x.com" || lowerHost.hasSuffix(".x.com") || lowerHost == "twitter.com" || lowerHost.hasSuffix(".twitter.com") {
+                let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let label = path.isEmpty ? "Home" : (path.contains("/") ? path : "@\(path)")
+                return FeedChannel(title: label, query: trimmed, webURLString: trimmed, symbolName: "person.fill")
+            }
             let label = url.path.count > 1 ? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : host
             return FeedChannel(title: label, query: "rss:\(trimmed)", webURLString: trimmed, symbolName: "dot.radiowaves.up.forward")
         }
-        if trimmed.lowercased().hasPrefix("at://") {
-            let shortName = trimmed.split(separator: "/").last.map(String.init) ?? "Feed"
-            return FeedChannel(title: shortName, query: trimmed, webURLString: primaryWebURLString, symbolName: "sparkles")
-        }
         if trimmed.hasPrefix("@") {
-            let rawHandle = String(trimmed.dropFirst()).lowercased().filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
-            guard !rawHandle.isEmpty else { return nil }
-            let fullHandle = rawHandle.contains(".") ? rawHandle : "\(rawHandle).bsky.social"
-            return FeedChannel(title: "@\(fullHandle)", query: "@\(fullHandle)", webURLString: "https://bsky.app/profile/\(fullHandle)", symbolName: "person.fill")
+            let handle = String(trimmed.dropFirst()).filter { $0.isLetter || $0.isNumber || $0 == "_" }
+            guard !handle.isEmpty else { return nil }
+            return FeedChannel(
+                title: "@\(handle)",
+                query: "@\(handle)",
+                webURLString: "https://x.com/\(handle)",
+                symbolName: "person.fill"
+            )
         }
         guard let searchURL = searchWebURL(query: trimmed)?.absoluteString else { return nil }
         return FeedChannel(title: trimmed, query: trimmed, webURLString: searchURL, symbolName: "magnifyingglass")
@@ -91,7 +101,7 @@ enum AppBrand {
     static func composeWebURL(text: String, destination: String) -> URL? {
         let trimmed = text.trimmed
         guard !trimmed.isEmpty else { return URL(string: composeBlankURLString) }
-        var comps = URLComponents(string: "https://bsky.app/intent/compose")
+        var comps = URLComponents(string: "https://x.com/intent/tweet")
         comps?.queryItems = [URLQueryItem(name: "text", value: trimmed)]
         return comps?.url
     }

@@ -84,7 +84,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="latest"
-          NOTES="WristX v6.0.0 — Complete native Apple Watch (42mm) & iPhone Bluesky + RSS reader ($0 free): opens straight into live native posts, multi-photo galleries, muted auto-playing videos, and nested replies with zero broken Watch browser. Sign in once on iPhone and your real Bluesky session automatically syncs to Apple Watch over WatchConnectivity for Following, Likes, Reposts, Replies, New Posts, and live Search (**WristX.ipa**, BariStore 1-tap update ready)."
+          NOTES="WristX v7.0.0 — Sign in to your real X account once on iPhone and your real For You, Following, Explore, and pinned X feeds sync straight to your Apple Watch natively over WatchConnectivity (with photos, videos, nested replies, likes, reposts, bookmarks, and live Watch search — no Watch login or Watch browser required)."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "WristX Latest IPA" --notes "${NOTES}"
             gh release upload "${TAG}" build/WristX.ipa --clobber

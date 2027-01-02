@@ -94,9 +94,11 @@ struct AccountProfile: Identifiable, Codable, Equatable, Hashable {
     var customFeedURL: String = ""
     /// Isolates Live Web in an ephemeral session so cookies never persist or mix.
     var ephemeralWebSession: Bool = false
+    /// True when the paired iPhone has an active signed-in session cookie for this account.
+    var isWebSignedIn: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, label, handle, colorHex, apiToken, refreshToken, accountDID, instanceHost, customFeedURL, ephemeralWebSession
+        case id, label, handle, colorHex, apiToken, refreshToken, accountDID, instanceHost, customFeedURL, ephemeralWebSession, isWebSignedIn
     }
 
     var badgeInitial: String {
@@ -104,7 +106,7 @@ struct AccountProfile: Identifiable, Codable, Equatable, Hashable {
         return source.first.map { String($0).uppercased() } ?? "A"
     }
 
-    var isSignedInAccount: Bool { !apiToken.trimmed.isEmpty }
+    var isSignedInAccount: Bool { isWebSignedIn || !apiToken.trimmed.isEmpty }
     var hasLiveNativeSource: Bool { true }
 
     var displaySubtitle: String {
@@ -112,9 +114,9 @@ struct AccountProfile: Identifiable, Codable, Equatable, Hashable {
     }
 
     var modeLabel: String {
-        if !apiToken.trimmed.isEmpty { return "Signed In" }
+        if isWebSignedIn { return "Signed In" }
         if !customFeedURL.trimmed.isEmpty { return "Custom Feed" }
-        return ephemeralWebSession ? "Private" : "Native Feed"
+        return ephemeralWebSession ? "Private" : "Tap to Sign In"
     }
 }
 
@@ -131,6 +133,7 @@ extension AccountProfile {
         instanceHost = try c.val(.instanceHost, "")
         customFeedURL = try c.val(.customFeedURL, "")
         ephemeralWebSession = try c.val(.ephemeralWebSession, false)
+        isWebSignedIn = try c.val(.isWebSignedIn, false)
     }
 }
 
@@ -158,15 +161,15 @@ struct WatchQOLSettings: Codable, Equatable {
     var hapticsEnabled: Bool = true
     var mutedKeywords: [String] = []
     var quickReplies: [String] = WatchQOLSettings.defaultQuickReplies
-    /// Active account's auth JWT/token (auto-synced from iPhone to Watch on sign-in).
+    /// Active account's optional bearer token for custom feeds.
     var apiToken: String = ""
-    /// Active account's refresh JWT (used by Bluesky AT Protocol to renew access tokens).
+    /// Reserved for optional custom feed token refresh.
     var refreshToken: String = ""
-    /// Active account's DID (used by Bluesky AT Protocol writes).
+    /// Reserved for optional custom feed identity.
     var accountDID: String = ""
-    /// Active account's server host (e.g. https://bsky.social or https://lemmy.world).
+    /// Reserved for optional custom feed host.
     var instanceHost: String = ""
-    /// Active account's optional free RSS / Atom / JSON Feed 1.1 URL.
+    /// Active account's optional RSS / Atom / JSON Feed 1.1 URL.
     var customFeedURL: String = ""
     /// Keeps login cookies in Live Web mode for non-ephemeral accounts.
     var staySignedInWeb: Bool = true
@@ -391,12 +394,15 @@ struct SyncPayload: Codable {
     var channels: [FeedChannel]
     var savedPosts: [SocialPost]? = nil
     var queuedPosts: [SocialPost]? = nil
+    var syncedFeedPosts: [SocialPost]? = nil
+    var syncedFeedChannelTitle: String? = nil
+    var isWebSignedIn: Bool? = nil
     var accounts: [AccountProfile]? = nil
     var activeAccountID: UUID? = nil
     var updatedAt: Date? = Date()
 
     enum CodingKeys: String, CodingKey {
-        case settings, channels, savedPosts, queuedPosts, accounts, activeAccountID, updatedAt
+        case settings, channels, savedPosts, queuedPosts, syncedFeedPosts, syncedFeedChannelTitle, isWebSignedIn, accounts, activeAccountID, updatedAt
     }
 }
 
@@ -407,10 +413,50 @@ extension SyncPayload {
         channels = try c.val(.channels, [])
         savedPosts = try c.decodeIfPresent([SocialPost].self, forKey: .savedPosts)
         queuedPosts = try c.decodeIfPresent([SocialPost].self, forKey: .queuedPosts)
+        syncedFeedPosts = try c.decodeIfPresent([SocialPost].self, forKey: .syncedFeedPosts)
+        syncedFeedChannelTitle = try c.decodeIfPresent(String.self, forKey: .syncedFeedChannelTitle)
+        isWebSignedIn = try c.decodeIfPresent(Bool.self, forKey: .isWebSignedIn)
         accounts = try c.decodeIfPresent([AccountProfile].self, forKey: .accounts)
         activeAccountID = try c.decodeIfPresent(UUID.self, forKey: .activeAccountID)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
+}
+
+enum WatchBridgeCommandKind: String, Codable {
+    case fetchFeed
+    case fetchComments
+    case search
+    case performAction
+}
+
+enum WatchBridgeInteraction: String, Codable {
+    case like
+    case unlike
+    case downvote
+    case repost
+    case bookmark
+    case reply
+    case compose
+}
+
+struct WatchBridgeRequest: Codable {
+    var kind: WatchBridgeCommandKind
+    var urlString: String? = nil
+    var query: String? = nil
+    var channelQuery: String? = nil
+    var interaction: WatchBridgeInteraction? = nil
+    var text: String? = nil
+    var destination: String? = nil
+    var accountID: UUID? = nil
+}
+
+struct WatchBridgeResponse: Codable {
+    var ok: Bool
+    var signedIn: Bool = false
+    var handle: String? = nil
+    var message: String? = nil
+    var posts: [SocialPost]? = nil
+    var comments: [SocialComment]? = nil
 }
 
 private extension KeyedDecodingContainer {

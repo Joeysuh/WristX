@@ -224,11 +224,35 @@ struct WatchRootView: View {
 
     private var nativeEmptySection: some View {
         let caughtUp = store.settings.hideReadPosts && !store.posts.isEmpty
+        let needsPhoneSync = store.posts.isEmpty
         return Section {
             VStack(spacing: 8) {
                 if store.isLoading {
                     ProgressView()
-                    Text("Loading feed...").font(.caption).foregroundStyle(Color.secondary)
+                    Text("Syncing from iPhone...").font(.caption).foregroundStyle(Color.secondary)
+                } else if needsPhoneSync {
+                    Image(systemName: "iphone.and.arrow.forward")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(accent)
+                    Text("Sign In on iPhone")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(Color.white)
+                    Text("Open \(AppBrand.appName) on iPhone and sign in to \(AppBrand.platformName). Your real feed syncs here automatically.")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        WatchHaptic.play(.click, enabled: store.settings.hapticsEnabled)
+                        Task { await store.refreshFeed() }
+                    } label: {
+                        Text("Sync from iPhone")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accentForeground)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .background(Capsule().fill(accent))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 } else {
                     Image(systemName: caughtUp ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle")
                         .font(.system(size: 24, weight: .semibold))
@@ -496,7 +520,7 @@ private struct QuickComposeWatchSheet: View {
             Form {
                 if !AppBrand.isMicroblog {
                     Section {
-                        TextField("c/community (e.g. c/technology)", text: $destination)
+                        TextField("r/subreddit (e.g. r/technology)", text: $destination)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
@@ -505,14 +529,14 @@ private struct QuickComposeWatchSheet: View {
                     TextField("Dictate or type...", text: $draft)
                 } footer: {
                     HStack {
-                        Text(store.activeAccount.map { "As \($0.label)" } ?? "Sign in on iPhone to post").lineLimit(1).minimumScaleFactor(0.85)
+                        Text(store.activeAccount.map { "As \($0.label)" } ?? "Sends draft to iPhone").lineLimit(1).minimumScaleFactor(0.85)
                         Spacer()
                         Text("\(remaining)").monospacedDigit().foregroundStyle(remaining < 0 ? Color.red : Color.secondary)
                     }
                 }
                 WatchPrimaryListButton(
-                    title: isPosting ? "Posting..." : "Post Now",
-                    enabled: canSubmit && store.settings.isAuthenticated,
+                    title: isPosting ? "Saving..." : "Send Draft to iPhone",
+                    enabled: canSubmit,
                     accent: store.settings.resolvedAccent,
                     accentForeground: store.settings.resolvedAccentForeground
                 ) {

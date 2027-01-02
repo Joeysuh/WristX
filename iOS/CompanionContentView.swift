@@ -116,23 +116,39 @@ struct CompanionContentView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var webController = LiveWebController()
+    @StateObject private var bridgeController = WatchBridgeController()
     @State private var selectedTab: CompanionTab = .feed
-    @State private var feedSurface: CompanionFeedSurface = .cards
+    @State private var feedSurface: CompanionFeedSurface = .isolated
     @State private var safariDestination: SafariURLItem?
-    @State private var showingNativeSignIn = false
+    @State private var showingAddAccount = false
     @State private var sessionResetNonce = 0
 
     private var theme: AccentTheme { AccentTheme(preset: store.settings.accentPreset, scheme: colorScheme) }
+    private var bridgeSessionID: String {
+        LiveWebController.sessionKey(accountID: store.storageAccountID, isEphemeral: store.shouldUseEphemeralWebSession, nonce: sessionResetNonce)
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
+            // Invisible 1pt background WebView sharing the active account's cookie store to serve live Apple Watch requests.
+            WatchBridgeWebHost(
+                bridge: bridgeController,
+                accountID: store.storageAccountID,
+                isEphemeral: store.shouldUseEphemeralWebSession,
+                sessionResetNonce: sessionResetNonce
+            )
+            .id("bridge-\(bridgeSessionID)")
+            .frame(width: 1, height: 1)
+            .opacity(0.01)
+            .allowsHitTesting(false)
+
             TabView(selection: $selectedTab) {
                 CompanionFeedPreviewView(
                     webController: webController,
                     feedSurface: $feedSurface,
                     sessionResetNonce: sessionResetNonce,
                     onOpenInSafari: openInSafari,
-                    onShowSignIn: { showingNativeSignIn = true },
+                    onShowSignIn: openLiveLogin,
                     onOpenStudio: { selectedTab = .studio },
                     onOpenAccounts: { selectedTab = .accounts },
                     onSwitchAccount: { switchAccountAndOpenFeed(to: $0, loadingURL: nil) }
@@ -146,7 +162,8 @@ struct CompanionContentView: View {
                     sessionResetNonce: $sessionResetNonce,
                     onSwitchAccount: { switchAccountAndOpenFeed(to: $0, loadingURL: $1) },
                     onOpenInSafari: openInSafari,
-                    onShowSignIn: { showingNativeSignIn = true },
+                    onShowSignIn: openLiveLogin,
+                    onAddAccount: { showingAddAccount = true },
                     onAccountCreated: handleAccountCreated
                 )
                 .tabItem { Label("Accounts", systemImage: "person.2.circle.fill") }
@@ -186,21 +203,53 @@ struct CompanionContentView: View {
             SafariBrowserView(url: item.url, tintColor: theme.tint)
                 .ignoresSafeArea()
         }
-        .sheet(isPresented: $showingNativeSignIn) {
-            NativeSignInSheet(theme: theme) {
-                feedSurface = .cards
-                selectedTab = .feed
+        .sheet(isPresented: $showingAddAccount) {
+            AccountEditorSheet(mode: .add) { _ in
+                handleAccountCreated(hasNativeSource: false)
             }
         }
+        .onAppear { wireBridgeCallbacks() }
         .onChange(of: store.settings) { _, _ in store.persistAndSync(immediate: false) }
         .onContinueUserActivity("com.wrist.viewpost") { activity in
             if let url = activity.webpageURL {
-                openInSafari(url)
+                webController.load(url)
+                feedSurface = .isolated
+                selectedTab = .feed
             } else {
-                feedSurface = .cards
                 selectedTab = .feed
             }
         }
+    }
+
+    private func wireBridgeCallbacks() {
+        webController.onFeedCaptured = { [weak store] captured, pageURL in
+            store?.ingestCapturedWebFeed(posts: captured, pageURL: pageURL, pushToWatch: true)
+        }
+        webController.onIdentityDetected = { [weak store] signedIn, handle, displayName in
+            store?.ingestDetectedWebIdentity(signedIn: signedIn, handle: handle, displayName: displayName)
+        }
+        store.watchBridgeHandler = { [weak bridgeController, weak store] request in
+            guard let bridgeController, let store else {
+                return WatchBridgeResponse(ok: false, message: "iPhone companion unavailable")
+            }
+            return await bridgeController.handleRequest(request, store: store)
+        }
+        store.onRequestVisibleWebRefresh = { [weak webController, weak store] channel in
+            guard let webController, let store else { return }
+            if let url = AppBrand.webURL(for: channel, sortOrder: store.settings.sortOrder) ?? channel.webURL {
+                webController.load(url)
+            } else {
+                webController.reload()
+            }
+        }
+    }
+
+    private func openLiveLogin() {
+        if let loginURL = URL(string: AppBrand.loginWebURLString) {
+            webController.load(loginURL)
+        }
+        feedSurface = .isolated
+        selectedTab = .feed
     }
 
     private func openInSafari(_ url: URL) {
@@ -210,9 +259,11 @@ struct CompanionContentView: View {
 
     private func handleAccountCreated(hasNativeSource: Bool) {
         webController.clearSessionState()
-        feedSurface = .cards
+        if let loginURL = URL(string: AppBrand.loginWebURLString) {
+            webController.navigate(to: loginURL)
+        }
+        feedSurface = .isolated
         selectedTab = .feed
-        Task { await store.refreshFeed() }
     }
 
     private func switchAccountAndOpenFeed(to accountID: UUID, loadingURL url: URL?) {
@@ -224,13 +275,10 @@ struct CompanionContentView: View {
         if switching { webController.clearSessionState() }
         if let url {
             webController.navigate(to: url, sessionKey: targetKey)
-            feedSurface = .isolated
-        } else {
-            feedSurface = .cards
         }
+        feedSurface = .isolated
         if switching {
             store.switchAccount(to: accountID)
-            Task { await store.refreshFeed() }
         }
         selectedTab = .feed
     }
@@ -240,14 +288,13 @@ struct CompanionContentView: View {
         Task {
             await webController.purgeActiveWebData()
             store.resetDefaults()
-            feedSurface = .cards
+            feedSurface = .isolated
             safariDestination = nil
             webController.clearSessionState()
             sessionResetNonce += 1
             for id in oldIDs {
                 await AppStore.purgeWebDataStore(for: id, deleteContainer: true)
             }
-            await store.refreshFeed()
         }
     }
 }
@@ -262,6 +309,7 @@ private struct AccountsTabView: View {
     let onSwitchAccount: (UUID, URL?) -> Void
     let onOpenInSafari: (URL) -> Void
     let onShowSignIn: () -> Void
+    let onAddAccount: () -> Void
     let onAccountCreated: (Bool) -> Void
 
     @State private var searchInput = ""
@@ -290,9 +338,9 @@ private struct AccountsTabView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Haptics.fire(.light, enabled: store.settings.hapticsEnabled)
-                        onShowSignIn()
+                        onAddAccount()
                     } label: { Image(systemName: "person.badge.plus") }
-                    .accessibilityLabel("Sign In to \(AppBrand.platformName)")
+                    .accessibilityLabel("Add \(AppBrand.platformName) Account")
                 }
             }
             .sheet(item: $accountBeingEdited) { account in
@@ -310,7 +358,7 @@ private struct AccountsTabView: View {
                 }
                 Button("Cancel", role: .cancel) { accountPendingSignOut = nil }
             } message: {
-                Text("Signs out on both iPhone and Apple Watch for this account.")
+                Text("Signs out and clears cookies for this \(AppBrand.platformName) account on iPhone and Apple Watch.")
             }
         }
     }
@@ -319,7 +367,11 @@ private struct AccountsTabView: View {
         Section {
             Button {
                 Haptics.fire(.medium, enabled: store.settings.hapticsEnabled)
-                onShowSignIn()
+                if store.accounts.isEmpty {
+                    onShowSignIn()
+                } else {
+                    onAddAccount()
+                }
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "person.crop.circle.badge.checkmark")
@@ -329,20 +381,20 @@ private struct AccountsTabView: View {
                         Text(store.accounts.isEmpty ? "Sign In to \(AppBrand.platformName)" : "Add Another \(AppBrand.platformName) Account")
                             .font(.body.weight(.semibold))
                             .foregroundStyle(Color.primary)
-                        Text("Syncs automatically to your Apple Watch")
+                        Text("Your real \(AppBrand.platformName) feed syncs automatically to Watch")
                             .font(.caption)
                             .foregroundStyle(Color.secondary)
                     }
                     Spacer()
-                    TagPill.accent("Sign In", theme: theme)
+                    TagPill.accent(store.accounts.isEmpty ? "Sign In" : "Add", theme: theme)
                 }
                 .padding(.vertical, 4)
             }
             .buttonStyle(.plain)
         } header: {
-            Text("Real Account · Synced to Watch")
+            Text("Real \(AppBrand.platformName) Account · Synced to Watch")
         } footer: {
-            Text(AppBrand.loginHelpNote)
+            Text("Sign in once with your \(AppBrand.platformName) username/email and password on the Feed tab. Your real feed syncs straight to your Apple Watch — no typing on Watch required.")
         }
     }
 
@@ -913,7 +965,7 @@ private struct WatchStudioTabView: View {
             }
             .onDelete { store.deleteChannels(at: $0) }
         } header: {
-            Text(AppBrand.isMicroblog ? "Pinned Feeds" : "Pinned Communities & HN")
+            Text(AppBrand.isMicroblog ? "Pinned X Feeds" : "Pinned Subreddits")
         } footer: {
             Text("Pinned items sync directly to the Feed strip and Apple Watch.")
         }
@@ -1083,7 +1135,7 @@ private struct WatchOLEDDeviceCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text(AppBrand.appName).font(.headline)
-                    TagPill(text: "v6.0", tint: theme.tint)
+                    TagPill(text: "v7.0", tint: theme.tint)
                 }
                 HStack(spacing: 6) {
                     if let active = store.activeAccount {
@@ -1091,8 +1143,8 @@ private struct WatchOLEDDeviceCard: View {
                         Text("\(active.label) · \(active.displaySubtitle)")
                             .font(.caption.weight(.medium)).foregroundStyle(Color.secondary).lineLimit(1)
                     } else {
-                        Image(systemName: "bolt.horizontal.circle.fill").font(.caption).foregroundStyle(theme.tint)
-                        Text("Native \(AppBrand.platformName) · Free")
+                        Image(systemName: "applewatch.radiowaves.left.and.right").font(.caption).foregroundStyle(theme.tint)
+                        Text("Live \(AppBrand.platformName) · Watch Sync")
                             .font(.caption.weight(.medium)).foregroundStyle(Color.secondary).lineLimit(1)
                     }
                 }
@@ -1229,7 +1281,7 @@ private struct AccountEditorSheet: View {
             Form {
                 Section("Account Details") {
                     TextField(isEditing ? "Account Name" : "Account Name (e.g. Personal, Work)", text: $label)
-                    TextField(AppBrand.isMicroblog ? "@handle.bsky.social (optional)" : "u/username (optional)", text: $handle)
+                    TextField(AppBrand.isMicroblog ? "@handle (optional)" : "u/username (optional)", text: $handle)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     HStack(spacing: 10) {
@@ -1264,12 +1316,12 @@ private struct AccountEditorSheet: View {
                     }
                 }
             }
-            .navigationTitle(isEditing ? "Edit Account" : "Add Real Account")
+            .navigationTitle(isEditing ? "Edit Account" : "Add \(AppBrand.platformName) Account")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isEditing ? "Save" : "Add", action: submit)
+                    Button(isEditing ? "Save" : "Add & Sign In", action: submit)
                         .disabled(label.trimmed.isEmpty)
                 }
             }
@@ -1367,133 +1419,6 @@ private struct BackupRestoreSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .onAppear { exportedJSON = store.exportBackupJSON() }
-        }
-    }
-}
-
-// MARK: - Native Sign In Sheet (Auto-Syncs to Apple Watch)
-
-private struct NativeSignInSheet: View {
-    @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
-    let theme: AccentTheme
-    var onSignedIn: () -> Void = {}
-
-    @State private var identifier = ""
-    @State private var secret = ""
-    @State private var totp = ""
-    @State private var instanceHost = AppBrand.defaultInstanceHost
-    @State private var showServerField = false
-    @State private var isSubmitting = false
-    @State private var errorMessage: String?
-
-    private var canSubmit: Bool {
-        !identifier.trimmed.isEmpty && !secret.isEmpty && !isSubmitting
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 12) {
-                        BrandMarkView(size: 32)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Sign In to \(AppBrand.platformName)")
-                                .font(.subheadline.weight(.bold))
-                            Text(AppBrand.loginHelpNote)
-                                .font(.caption)
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                Section("Credentials") {
-                    TextField(AppBrand.loginIdentifierLabel, text: $identifier)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.emailAddress)
-                        .textContentType(.username)
-                    SecureField(AppBrand.loginSecretLabel, text: $secret)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .textContentType(.password)
-                    if AppBrand.supportsTOTP {
-                        TextField("2FA Code (if enabled)", text: $totp)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.numberPad)
-                            .textContentType(.oneTimeCode)
-                    }
-                }
-
-                Section {
-                    DisclosureGroup("Server / Instance", isExpanded: $showServerField) {
-                        TextField(AppBrand.defaultInstanceHost, text: $instanceHost)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                    }
-                } footer: {
-                    Text("Default: \(AppBrand.defaultInstanceHost). Your session token syncs directly to Apple Watch over WatchConnectivity.")
-                }
-
-                if let errorMessage {
-                    Section {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(Color.orange)
-                    }
-                }
-
-                Section {
-                    Button {
-                        Task { await submit() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isSubmitting {
-                                ProgressView()
-                                Text("Signing in...").font(.subheadline.weight(.semibold))
-                            } else {
-                                Label("Sign In & Sync to Watch", systemImage: "applewatch.radiowaves.left.and.right")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            Spacer()
-                        }
-                        .foregroundStyle(canSubmit ? theme.tint : Color.secondary)
-                    }
-                    .disabled(!canSubmit)
-                }
-            }
-            .navigationTitle("Sign In")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                        .disabled(isSubmitting)
-                }
-            }
-        }
-    }
-
-    private func submit() async {
-        errorMessage = nil
-        isSubmitting = true
-        defer { isSubmitting = false }
-        do {
-            _ = try await store.signInNativeAccount(
-                identifier: identifier.trimmed,
-                secret: secret,
-                instanceHost: instanceHost.trimmed.isEmpty ? AppBrand.defaultInstanceHost : instanceHost.trimmed,
-                totp: totp.trimmed
-            )
-            Haptics.fire(.medium, enabled: store.settings.hapticsEnabled)
-            dismiss()
-            onSignedIn()
-        } catch {
-            Haptics.fire(.heavy, enabled: store.settings.hapticsEnabled)
-            errorMessage = error.localizedDescription
         }
     }
 }

@@ -79,10 +79,10 @@ struct CompanionFeedPreviewView: View {
                 }
                 if !isShowingSafariHub {
                     channelStrip.background(Color(.systemBackground))
-                    if isShowingCards && !store.settings.isAuthenticated {
+                    if isShowingIsolated {
+                        liveWatchSyncBanner
+                    } else if isShowingCards && !store.isWebSignedIn && store.posts.isEmpty {
                         nativeSignInPromptBanner
-                    } else if isShowingIsolated && !webController.isSignedIn {
-                        safariSignInBanner
                     }
                     Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
                 }
@@ -114,22 +114,22 @@ struct CompanionFeedPreviewView: View {
             .sheet(isPresented: $showingComposeSheet) {
                 CompanionComposeSheet(theme: theme)
             }
-            .task {
-                if isShowingCards && store.posts.isEmpty && !store.isLoading {
-                    await store.refreshFeed()
+            .onAppear {
+                if isShowingIsolated {
+                    webController.checkAuthCookies()
+                    webController.triggerImmediateExtract()
                 }
             }
-            .onAppear {
-                if isShowingIsolated { webController.checkAuthCookies() }
-            }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active && isShowingIsolated { webController.checkAuthCookies() }
+                if phase == .active && isShowingIsolated {
+                    webController.checkAuthCookies()
+                    webController.triggerImmediateExtract()
+                }
             }
             .onChange(of: feedSurface) { _, newSurface in
-                if newSurface == .cards && store.posts.isEmpty && !store.isLoading {
-                    Task { await store.refreshFeed() }
-                } else if newSurface == .isolated {
+                if newSurface == .isolated {
                     webController.checkAuthCookies()
+                    webController.triggerImmediateExtract()
                 }
             }
         }
@@ -148,8 +148,7 @@ struct CompanionFeedPreviewView: View {
                 if let home = store.channels.first {
                     openChannel(home)
                 } else if let homeURL = URL(string: AppBrand.primaryWebURLString) {
-                    if isShowingIsolated { webController.load(homeURL) }
-                    else { onOpenInSafari(homeURL) }
+                    webController.load(homeURL)
                 }
             } label: {
                 ZStack {
@@ -172,20 +171,23 @@ struct CompanionFeedPreviewView: View {
                 }
                 .disabled(store.isLoading)
             } else if isShowingIsolated {
-                toolbarIcon("arrow.clockwise", width: 22, label: "Reload Page") { webController.reload() }
+                toolbarIcon("arrow.clockwise", width: 22, label: "Reload & Sync to Watch") {
+                    webController.reload()
+                }
             }
         }
     }
 
     private var modeToggle: some View {
         HStack(spacing: 2) {
-            modeChip("Feed", active: isShowingCards) {
+            modeChip("Live \(AppBrand.platformName)", active: isShowingIsolated) {
                 haptic()
-                withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .cards }
+                withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .isolated }
             }
-            modeChip("Web", active: isShowingSafariHub) {
+            modeChip("Watch Feed", active: isShowingCards) {
                 haptic()
-                withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .safari }
+                webController.triggerImmediateExtract()
+                withAnimation(.easeInOut(duration: 0.18)) { feedSurface = .cards }
             }
         }
         .padding(2)
@@ -207,29 +209,27 @@ struct CompanionFeedPreviewView: View {
 
     private var trailingToolbarControls: some View {
         HStack(spacing: 5) {
-            if isShowingCards && store.settings.isAuthenticated {
-                toolbarIcon("square.and.pencil", width: 24, tint: theme.tint, label: "New Post") {
-                    showingComposeSheet = true
-                }
-            } else if isShowingIsolated {
+            if isShowingIsolated {
                 toolbarIcon(
-                    isCurrentPageQueued ? "clock.badge.checkmark.fill" : "applewatch.and.arrow.forward",
+                    "applewatch.radiowaves.left.and.right",
                     width: 24,
-                    tint: isCurrentPageQueued ? theme.tint : Color.primary,
-                    label: isCurrentPageQueued ? "In Apple Watch Queue" : "Send to Apple Watch",
+                    tint: store.posts.isEmpty ? Color.primary : Color.green,
+                    label: "Sync Feed to Apple Watch",
                     style: .medium
                 ) {
-                    store.queueWebPage(title: activePageTitle, urlString: activeURLString)
+                    webController.triggerImmediateExtract()
+                    store.persistAndSync(immediate: true)
+                    store.pushLiveFeedMessageToWatchIfReachable()
+                    store.showToast(store.posts.isEmpty ? "Sign in & scroll to capture feed" : "Synced \(store.posts.count) posts to Apple Watch", isError: false)
                 }
-                .disabled(!canCaptureCurrentPage)
 
                 toolbarIcon(
-                    isCurrentPageSaved ? "bookmark.fill" : "bookmark",
+                    isCurrentPageQueued ? "clock.badge.checkmark.fill" : "clock.badge.plus",
                     width: 22,
-                    tint: isCurrentPageSaved ? theme.tint : Color.primary,
-                    label: isCurrentPageSaved ? "Bookmarked" : "Bookmark Page"
+                    tint: isCurrentPageQueued ? theme.tint : Color.primary,
+                    label: isCurrentPageQueued ? "In Apple Watch Queue" : "Send Page to Watch Queue"
                 ) {
-                    store.saveWebPage(title: activePageTitle, urlString: activeURLString)
+                    store.queueWebPage(title: activePageTitle, urlString: activeURLString)
                 }
                 .disabled(!canCaptureCurrentPage)
             }
@@ -237,12 +237,58 @@ struct CompanionFeedPreviewView: View {
         }
     }
 
+    private var liveWatchSyncBanner: some View {
+        let signedIn = webController.isSignedIn || store.isWebSignedIn
+        let handle = webController.detectedHandle.trimmed.isEmpty ? (store.activeAccount?.handle.trimmed ?? "") : webController.detectedHandle.trimmed
+        return HStack(spacing: 8) {
+            if signedIn {
+                Circle().fill(Color.green).frame(width: 7, height: 7)
+                Text(handle.isEmpty
+                     ? (store.posts.isEmpty ? "Signed in · Loading feed for Watch..." : "Watch synced · \(store.posts.count) posts")
+                     : "\(handle) · \(store.posts.count) posts on Watch")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    haptic(.medium)
+                    webController.triggerImmediateExtract()
+                    store.persistAndSync(immediate: true)
+                    store.pushLiveFeedMessageToWatchIfReachable()
+                    store.showToast(store.posts.isEmpty ? "Scroll your feed to capture posts" : "Pushed \(store.posts.count) posts to Watch", isError: false)
+                } label: {
+                    TagPill(text: "Sync Watch", systemImage: "applewatch", tint: .green)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Image(systemName: "person.badge.key.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.tint)
+                Text("Sign in with username/email & password to sync to Watch")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    haptic()
+                    onShowSignIn()
+                } label: {
+                    TagPill.accent("Sign In", theme: theme)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemGroupedBackground).opacity(0.85))
+    }
+
     private var nativeSignInPromptBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "applewatch.radiowaves.left.and.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(theme.tint)
-            Text("Sign in once to sync your real \(AppBrand.platformName) account to Watch")
+            Text("Sign in to \(AppBrand.platformName) to load your real feed on iPhone & Watch")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Color.secondary)
                 .lineLimit(1)
@@ -448,7 +494,7 @@ struct CompanionFeedPreviewView: View {
     private var pinnedFeedsCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(AppBrand.isMicroblog ? "Pinned Feeds" : "Pinned Communities & HN")
+                Text(AppBrand.isMicroblog ? "Pinned X Feeds" : "Pinned Subreddits")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Button {
@@ -802,27 +848,24 @@ struct CompanionFeedPreviewView: View {
 
     private var emptyFeedCard: some View {
         ContentUnavailableView {
-            Label("No Posts Loaded", systemImage: "tray")
+            Label("No Synced Posts Yet", systemImage: "applewatch")
         } description: {
             if store.settings.hideReadPosts && !store.posts.isEmpty {
                 Text("All loaded posts are marked read. Turn off Hide Read Posts or pull to refresh.")
             } else if store.settings.mediaOnly && !store.posts.isEmpty {
                 Text("No loaded posts contain photos or videos while Media Only is on.")
             } else {
-                Text("Pull down to refresh your connected feed or open \(AppBrand.platformName) in Safari.")
+                Text("Switch to Live \(AppBrand.platformName) and sign in with your account. Posts automatically sync here and to your Apple Watch.")
             }
         } actions: {
             HStack(spacing: 10) {
-                Button("Open Safari") {
-                    feedSurface = .safari
-                    if let url = store.activeChannel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
-                        onOpenInSafari(url)
-                    }
+                Button("Open Live \(AppBrand.platformName)") {
+                    feedSurface = .isolated
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
+                .foregroundStyle(theme.prominentForeground)
                 Button("Refresh") { Task { await store.refreshFeed() } }
-                    .buttonStyle(.borderedProminent)
-                    .foregroundStyle(theme.prominentForeground)
+                    .buttonStyle(.bordered)
             }
         }
         .padding(.vertical, 24)
@@ -858,13 +901,21 @@ struct CompanionFeedPreviewView: View {
 
     private func openChannel(_ channel: FeedChannel) {
         store.activeChannel = channel
+        if channel.query.hasPrefix("rss:") {
+            feedSurface = .cards
+            Task { await store.refreshFeed(channel: channel) }
+            return
+        }
         switch resolvedSurface {
         case .safari:
-            if let url = channel.webURL ?? URL(string: AppBrand.primaryWebURLString) {
+            if let url = AppBrand.webURL(for: channel, sortOrder: store.settings.sortOrder) ?? channel.webURL {
                 onOpenInSafari(url)
             }
         case .isolated:
-            if let url = channel.webURL {
+            if AppBrand.isMicroblog, (channel.query == "x:following" || channel.query == "x:foryou"),
+               webController.currentURL?.path.lowercased().hasPrefix("/home") == true {
+                webController.switchXHomeTab(channel.query == "x:following" ? "following" : "foryou")
+            } else if let url = AppBrand.webURL(for: channel, sortOrder: store.settings.sortOrder) ?? channel.webURL {
                 webController.load(url)
             }
         case .cards:
@@ -1468,7 +1519,7 @@ private struct CompanionComposeSheet: View {
             Form {
                 if !AppBrand.isMicroblog {
                     Section("Community") {
-                        TextField("c/technology", text: $destination)
+                        TextField("r/technology", text: $destination)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }

@@ -52,8 +52,13 @@ final class LiveWebController: ObservableObject {
     @Published private(set) var currentURL: URL?
     @Published private(set) var pageTitle: String = ""
     @Published private(set) var isSignedIn = false
+    @Published private(set) var detectedHandle: String = ""
+    @Published private(set) var capturedPostCount: Int = 0
     @Published private(set) var lastError: String?
     @Published private(set) var activePopup: PopupWebSession?
+
+    var onFeedCaptured: (([SocialPost], URL?) -> Void)?
+    var onIdentityDetected: ((Bool, String, String) -> Void)?
 
     fileprivate weak var webView: WKWebView?
     private(set) var activeAccountID: UUID?
@@ -68,8 +73,8 @@ final class LiveWebController: ObservableObject {
     nonisolated static func hasSignedInCookie(in cookies: [HTTPCookie]) -> Bool {
         let now = Date()
         let isReddit = !AppBrand.isMicroblog
-        let targetNames: Set<String> = isReddit ? ["jwt", "reddit_session"] : ["auth_token"]
-        let allowedDomains: [String] = isReddit ? ["lemmy.world", "reddit.com"] : ["bsky.app", "x.com", "twitter.com"]
+        let targetNames: Set<String> = isReddit ? ["reddit_session", "token_v2", "session_tracker"] : ["auth_token"]
+        let allowedDomains: [String] = isReddit ? ["reddit.com"] : ["x.com", "twitter.com"]
 
         return cookies.contains { cookie in
             guard targetNames.contains(cookie.name) else { return false }
@@ -161,6 +166,49 @@ final class LiveWebController: ObservableObject {
         checkAuthCookies()
     }
 
+    func triggerImmediateExtract() {
+        guard let webView else { return }
+        webView.evaluateJavaScript("window.__wristExtractFeed ? window.__wristExtractFeed() : null") { [weak self] value, _ in
+            guard let dict = value as? [String: Any] else { return }
+            Task { @MainActor [weak self] in
+                self?.handleBridgePayload(dict)
+            }
+        }
+    }
+
+    func switchXHomeTab(_ tab: String) {
+        guard AppBrand.isMicroblog, let webView else { return }
+        let safe = tab == "following" ? "following" : "foryou"
+        webView.evaluateJavaScript("window.__wristSwitchXTab && window.__wristSwitchXTab('\(safe)')") { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_100_000_000)
+                self?.triggerImmediateExtract()
+            }
+        }
+    }
+
+    fileprivate func handleBridgePayload(_ dict: [String: Any]) {
+        if let ident = dict["identity"] as? [String: Any] {
+            let domSignedIn = ident["signedIn"] as? Bool ?? false
+            let handle = (ident["handle"] as? String)?.trimmed ?? ""
+            let displayName = (ident["displayName"] as? String)?.trimmed ?? ""
+            let effectiveSignedIn = domSignedIn || isSignedIn
+            if domSignedIn && !isSignedIn { isSignedIn = true }
+            if !handle.isEmpty && detectedHandle != handle { detectedHandle = handle }
+            if effectiveSignedIn || !handle.isEmpty {
+                onIdentityDetected?(effectiveSignedIn, handle, displayName)
+            }
+        }
+        if let rawPosts = dict["posts"] as? [[String: Any]], !rawPosts.isEmpty {
+            let parsed = WatchBridgeParser.parsePosts(from: rawPosts)
+            if !parsed.isEmpty {
+                capturedPostCount = parsed.count
+                let pageURL = (dict["url"] as? String).flatMap(URL.init(string:)) ?? currentURL
+                onFeedCaptured?(parsed, pageURL)
+            }
+        }
+    }
+
     func clearSessionState() {
         dismissPopup()
         activeAccountID = nil
@@ -171,6 +219,8 @@ final class LiveWebController: ObservableObject {
         currentURL = nil
         pageTitle = ""
         isSignedIn = false
+        detectedHandle = ""
+        capturedPostCount = 0
         lastError = nil
         pendingURL = nil
         pendingSessionKey = nil
@@ -256,6 +306,10 @@ final class LiveWebController: ObservableObject {
         lastError = nil
         syncMetrics(from: webView)
         checkAuthCookies()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            self?.triggerImmediateExtract()
+        }
     }
 
     fileprivate func recordNavigationError(_ error: Error, from webView: WKWebView) {
@@ -471,6 +525,9 @@ struct LiveSocialWebView: UIViewRepresentable {
         config.allowsPictureInPictureMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let bridgeScript = WKUserScript(source: WristDOMBridgeScript.source, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+        config.userContentController.addUserScript(bridgeScript)
+        config.userContentController.add(WeakBridgeMessageProxy(target: context.coordinator), name: WristDOMBridgeScript.messageHandlerName)
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -499,6 +556,14 @@ struct LiveSocialWebView: UIViewRepresentable {
         coordinator.unbind(webView: uiView)
     }
 
+    private final class WeakBridgeMessageProxy: NSObject, WKScriptMessageHandler {
+        weak var target: Coordinator?
+        init(target: Coordinator) { self.target = target }
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            target?.handleScriptMessage(message)
+        }
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
         weak var controller: LiveWebController?
         private weak var refreshControl: UIRefreshControl?
@@ -512,6 +577,14 @@ struct LiveSocialWebView: UIViewRepresentable {
         deinit {
             observations.forEach { $0.invalidate() }
             observedCookieStore?.remove(self)
+        }
+
+        func handleScriptMessage(_ message: WKScriptMessage) {
+            guard message.name == WristDOMBridgeScript.messageHandlerName,
+                  let dict = message.body as? [String: Any] else { return }
+            WebNavPolicy.dispatchToMain { [weak self] in
+                self?.controller?.handleBridgePayload(dict)
+            }
         }
 
         func bind(webView: WKWebView, refreshControl: UIRefreshControl) {
@@ -551,6 +624,7 @@ struct LiveSocialWebView: UIViewRepresentable {
             observations.removeAll()
             observedCookieStore?.remove(self)
             observedCookieStore = nil
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: WristDOMBridgeScript.messageHandlerName)
             refreshControl?.endRefreshing()
             refreshControl?.removeTarget(self, action: nil, for: .valueChanged)
             webView.scrollView.refreshControl = nil

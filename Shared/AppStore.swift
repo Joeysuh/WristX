@@ -36,8 +36,16 @@ final class AppStore: NSObject, ObservableObject {
     @Published var toastMessage: String?
     @Published var toastIsError = false
     @Published var syncStatus = "Standalone"
+    @Published var isWebSignedIn = false
+    @Published var lastSyncedFeedAt: Date?
+    @Published var isWatchReachable = false
     @Published var lastTestResult: ConnectionTestResult?
     @Published var isTestingConnection = false
+
+    #if os(iOS)
+    var watchBridgeHandler: ((WatchBridgeRequest) async -> WatchBridgeResponse)?
+    var onRequestVisibleWebRefresh: ((FeedChannel) -> Void)?
+    #endif
 
     private let client = FeedAPIClient()
     private var nextCursor: String?
@@ -56,6 +64,9 @@ final class AppStore: NSObject, ObservableObject {
     private static let maxQueue = 25
     private static let maxSearches = 25
     nonisolated private static let contextKey = "sync_payload_v2"
+    nonisolated private static let bridgeRequestKey = "wrist_bridge_req_v1"
+    nonisolated private static let bridgeResponseKey = "wrist_bridge_res_v1"
+    nonisolated private static let liveFeedPushKey = "wrist_live_feed_v1"
     static let defaultStorageBucketID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
     private static let settingsKey = "\(AppBrand.storagePrefix).settings"
@@ -77,7 +88,7 @@ final class AppStore: NSObject, ObservableObject {
     private static func isLegacyPlaceholderAccount(_ account: AccountProfile) -> Bool {
         AppBrand.legacyPlaceholderAccountLabels.contains(account.label.trimmed)
             && account.handle.trimmed.isEmpty
-            && !account.hasLiveNativeSource
+            && !account.isSignedInAccount
     }
 
     override init() {
@@ -126,6 +137,7 @@ final class AppStore: NSObject, ObservableObject {
         self.localSearches = snapshot.searches
         self.readTodayDate = today
         self.postsReadToday = loadedReadToday
+        self.isWebSignedIn = loadedAccounts.first(where: { $0.id == resolvedID })?.isWebSignedIn ?? false
         super.init()
         recomputeVisiblePosts()
         prefetchMedia(around: 0)
@@ -166,51 +178,79 @@ final class AppStore: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Native Sign-In & Multi-Account Switching (Auto-Synced to Watch)
+    // MARK: - Real Signed-In Web Session Ingestion & Multi-Account Switching (Auto-Synced to Watch)
 
-    @discardableResult
-    func signInNativeAccount(identifier: String, secret: String, instanceHost: String = AppBrand.defaultInstanceHost, totp: String = "") async throws -> AccountProfile {
-        let result = try await client.signIn(identifier: identifier, secret: secret, instanceHost: instanceHost, totp: totp)
-        let colorHex = AccountProfile.paletteHexes[accounts.count % AccountProfile.paletteHexes.count]
-        if let idx = accounts.firstIndex(where: {
-            $0.handle.caseInsensitiveCompare(result.handle) == .orderedSame &&
-            $0.instanceHost.caseInsensitiveCompare(result.instanceHost) == .orderedSame
-        }) {
-            accounts[idx].label = result.label
-            accounts[idx].apiToken = result.accessToken
-            accounts[idx].refreshToken = result.refreshToken
-            accounts[idx].accountDID = result.accountDID
-            accounts[idx].instanceHost = result.instanceHost
-            let updated = accounts[idx]
-            if activeAccountID == updated.id {
-                isSwitchingAccount = true
-                settings.apiToken = updated.apiToken
-                settings.refreshToken = updated.refreshToken
-                settings.accountDID = updated.accountDID
-                settings.instanceHost = updated.instanceHost
-                isSwitchingAccount = false
-                persistAndSync(immediate: true)
-            } else {
-                switchAccount(to: updated.id)
+    func ingestDetectedWebIdentity(signedIn: Bool, handle: String, displayName: String) {
+        let cleanHandle = handle.trimmed
+        let cleanName = displayName.trimmed
+        var changed = false
+
+        if isWebSignedIn != signedIn {
+            isWebSignedIn = signedIn
+            changed = true
+        }
+
+        if signedIn {
+            if let activeID = activeAccountID, let idx = accounts.firstIndex(where: { $0.id == activeID }) {
+                if !accounts[idx].isWebSignedIn { accounts[idx].isWebSignedIn = true; changed = true }
+                if !cleanHandle.isEmpty && accounts[idx].handle.caseInsensitiveCompare(cleanHandle) != .orderedSame {
+                    accounts[idx].handle = cleanHandle
+                    changed = true
+                }
+                if !cleanName.isEmpty && (accounts[idx].label == AppBrand.platformName || accounts[idx].label.isEmpty) {
+                    accounts[idx].label = cleanName
+                    changed = true
+                }
+            } else if accounts.isEmpty {
+                let label = !cleanName.isEmpty ? cleanName : (!cleanHandle.isEmpty ? cleanHandle : "My \(AppBrand.platformName)")
+                let profile = AccountProfile(
+                    id: Self.defaultStorageBucketID,
+                    label: label,
+                    handle: cleanHandle,
+                    colorHex: AppBrand.isMicroblog ? "1d9bf0" : "ff4500",
+                    isWebSignedIn: true
+                )
+                accounts = [profile]
+                activeAccountID = profile.id
+                changed = true
             }
-            showToast("Signed in as \(updated.label) · Synced to Watch", isError: false)
-            await refreshFeed()
-            return updated
-        } else {
-            let profile = AccountProfile(
-                label: result.label,
-                handle: result.handle,
-                colorHex: colorHex,
-                apiToken: result.accessToken,
-                refreshToken: result.refreshToken,
-                accountDID: result.accountDID,
-                instanceHost: result.instanceHost
-            )
-            accounts.append(profile)
-            switchAccount(to: profile.id)
-            showToast("Signed in as \(profile.label) · Synced to Watch", isError: false)
-            await refreshFeed()
-            return profile
+        } else if let activeID = activeAccountID, let idx = accounts.firstIndex(where: { $0.id == activeID }), accounts[idx].isWebSignedIn {
+            accounts[idx].isWebSignedIn = false
+            changed = true
+        }
+
+        if changed {
+            persistAndSync(immediate: true)
+        }
+    }
+
+    func ingestCapturedWebFeed(posts captured: [SocialPost], pageURL: URL?, pushToWatch: Bool = true) {
+        guard !captured.isEmpty else { return }
+        let savedIds = Set(savedPosts.map(\.id))
+        let existingMap = Dictionary(uniqueKeysWithValues: posts.map { ($0.id, $0) })
+
+        let merged: [SocialPost] = captured.map { item in
+            var copy = item
+            copy.isBookmarked = copy.isBookmarked || savedIds.contains(copy.id)
+            if let prev = existingMap[copy.id], copy.comments.isEmpty && !prev.comments.isEmpty {
+                copy.comments = prev.comments
+            }
+            return copy
+        }
+
+        let prevIDs = posts.prefix(15).map(\.id)
+        let newIDs = merged.prefix(15).map(\.id)
+        posts = merged
+        lastSyncedFeedAt = Date()
+        scheduleDiskCacheSave(posts)
+        prefetchMedia(around: 0)
+
+        if pushToWatch {
+            let orderChanged = prevIDs != newIDs
+            persistAndSync(immediate: orderChanged)
+            #if os(iOS)
+            pushLiveFeedMessageToWatchIfReachable()
+            #endif
         }
     }
 
@@ -223,6 +263,7 @@ final class AppStore: NSObject, ObservableObject {
         defer { isSwitchingAccount = false }
 
         activeAccountID = target?.id
+        isWebSignedIn = target?.isWebSignedIn ?? false
         settings.apiToken = target?.apiToken ?? ""
         settings.refreshToken = target?.refreshToken ?? ""
         settings.accountDID = target?.accountDID ?? ""
@@ -360,15 +401,17 @@ final class AppStore: NSObject, ObservableObject {
         let trimmed = query.trimmed
         guard !trimmed.isEmpty else { return [] }
         recordLocalSearch(trimmed)
-        do {
-            let results = try await withTokenRefresh { current in
-                try await client.searchPosts(query: trimmed, settings: current)
-            }
-            return results.isEmpty ? searchCachedPosts(query: trimmed) : results
-        } catch {
-            showToast(error.localizedDescription, isError: true)
-            return searchCachedPosts(query: trimmed)
+        let req = WatchBridgeRequest(kind: .search, query: trimmed, accountID: activeAccountID)
+        #if os(watchOS)
+        if let resp = await sendWatchBridgeRequest(req), let live = resp.posts, !live.isEmpty {
+            return live
         }
+        #else
+        if let resp = await watchBridgeHandler?(req), let live = resp.posts, !live.isEmpty {
+            return live
+        }
+        #endif
+        return searchCachedPosts(query: trimmed)
     }
 
     // MARK: - Read Tracking & Daily Stats
@@ -503,27 +546,7 @@ final class AppStore: NSObject, ObservableObject {
         scheduleSyncToCounterpart(immediate: false)
     }
 
-    // MARK: - Token Auto-Refresh & Feed Pagination
-
-    private func withTokenRefresh<T>(_ work: (WatchQOLSettings) async throws -> T) async throws -> T {
-        do {
-            return try await work(settings)
-        } catch APIError.unauthorized where !settings.refreshToken.trimmed.isEmpty {
-            if let renewed = try? await client.refreshSessionIfNeeded(settings: settings) {
-                isSwitchingAccount = true
-                settings.apiToken = renewed.accessToken
-                settings.refreshToken = renewed.refreshToken
-                if let activeID = activeAccountID, let idx = accounts.firstIndex(where: { $0.id == activeID }) {
-                    accounts[idx].apiToken = renewed.accessToken
-                    accounts[idx].refreshToken = renewed.refreshToken
-                }
-                isSwitchingAccount = false
-                persistAndSync(immediate: true)
-                return try await work(settings)
-            }
-            throw APIError.unauthorized
-        }
-    }
+    // MARK: - Live Feed Refresh & Comments (Bridged from Real Signed-In iPhone Session)
 
     func refreshFeed(channel: FeedChannel? = nil) async {
         if let channel { activeChannel = channel }
@@ -532,48 +555,64 @@ final class AppStore: NSObject, ObservableObject {
         hasMorePages = false
         defer { isLoading = false }
 
-        do {
-            let page = try await withTokenRefresh { current in
-                try await client.fetchFeed(channel: activeChannel, settings: current)
+        // 1) Optional direct RSS / Atom / JSON Feed URL
+        if activeChannel.query.hasPrefix("rss:") || !settings.customFeedURL.trimmed.isEmpty {
+            do {
+                let page = try await client.fetchFeed(channel: activeChannel, settings: settings)
+                let savedIds = Set(savedPosts.map(\.id))
+                posts = page.posts.map { var p = $0; p.isBookmarked = savedIds.contains(p.id); return p }
+                lastSyncedFeedAt = Date()
+                scheduleDiskCacheSave(posts)
+                prefetchMedia(around: 0)
+                showToast("Updated \(posts.count) posts", isError: false)
+                #if os(iOS)
+                persistAndSync(immediate: true)
+                pushLiveFeedMessageToWatchIfReachable()
+                #endif
+                return
+            } catch {
+                showToast(error.localizedDescription, isError: true)
+                return
             }
-            let savedIds = Set(savedPosts.map(\.id))
-            posts = page.posts.map { var p = $0; p.isBookmarked = savedIds.contains(p.id); return p }
-            nextCursor = page.nextCursor
-            hasMorePages = page.nextCursor != nil
-            scheduleDiskCacheSave(posts)
-            prefetchMedia(around: 0)
-            showToast("Updated \(posts.count) posts", isError: false)
-        } catch {
-            showToast(error.localizedDescription, isError: true)
         }
+
+        // 2) Real Signed-In X / Reddit Session Bridge
+        let targetURL = AppBrand.webURL(for: activeChannel, sortOrder: settings.sortOrder)?.absoluteString ?? AppBrand.primaryWebURLString
+        let req = WatchBridgeRequest(kind: .fetchFeed, urlString: targetURL, channelQuery: activeChannel.query, accountID: activeAccountID)
+
+        #if os(watchOS)
+        if let resp = await sendWatchBridgeRequest(req) {
+            if resp.signedIn { isWebSignedIn = true }
+            if let fresh = resp.posts, !fresh.isEmpty {
+                let savedIds = Set(savedPosts.map(\.id))
+                posts = fresh.map { var p = $0; p.isBookmarked = p.isBookmarked || savedIds.contains(p.id); return p }
+                lastSyncedFeedAt = Date()
+                scheduleDiskCacheSave(posts)
+                prefetchMedia(around: 0)
+                showToast("Synced \(posts.count) posts", isError: false)
+            } else if let msg = resp.message {
+                showToast(msg, isError: posts.isEmpty)
+            }
+        } else if posts.isEmpty {
+            showToast("Open \(AppBrand.appName) on iPhone to sync \(AppBrand.platformName)", isError: false)
+        } else {
+            showToast("Showing synced feed · Open iPhone app to refresh", isError: false)
+        }
+        #else
+        if let handler = watchBridgeHandler {
+            let resp = await handler(req)
+            if let fresh = resp.posts, !fresh.isEmpty {
+                ingestCapturedWebFeed(posts: fresh, pageURL: URL(string: targetURL), pushToWatch: true)
+                showToast("Synced \(fresh.count) posts to Watch", isError: false)
+                return
+            }
+        }
+        onRequestVisibleWebRefresh?(activeChannel)
+        #endif
     }
 
     func loadMoreIfNeeded() async {
-        guard !isLoading, !isLoadingMore, let cursor = nextCursor, !cursor.isEmpty else { return }
-        isLoadingMore = true
-        defer { isLoadingMore = false }
-
-        do {
-            let page = try await withTokenRefresh { current in
-                try await client.fetchFeed(channel: activeChannel, settings: current, cursor: cursor)
-            }
-            let existingIds = Set(posts.map(\.id))
-            let savedIds = Set(savedPosts.map(\.id))
-            let fresh = page.posts.compactMap { item -> SocialPost? in
-                guard !existingIds.contains(item.id) else { return nil }
-                var copy = item
-                copy.isBookmarked = savedIds.contains(copy.id)
-                return copy
-            }
-            let prevCount = posts.count
-            posts.append(contentsOf: fresh)
-            nextCursor = page.nextCursor
-            hasMorePages = page.nextCursor != nil
-            scheduleDiskCacheSave(posts)
-            if !fresh.isEmpty { prefetchMedia(around: prevCount) }
-        } catch {
-            showToast(error.localizedDescription, isError: true)
-        }
+        // Real feed pagination flows from iPhone scroll or Watch Refresh.
     }
 
     func loadComments(for postID: String) async {
@@ -581,9 +620,14 @@ final class AppStore: NSObject, ObservableObject {
         loadingCommentsForPostID = postID
         defer { if loadingCommentsForPostID == postID { loadingCommentsForPostID = nil } }
 
-        guard let loaded = try? await withTokenRefresh({ current in
-            try await client.fetchComments(for: target, settings: current)
-        }), !loaded.isEmpty else { return }
+        let req = WatchBridgeRequest(kind: .fetchComments, urlString: target.webURLString, accountID: activeAccountID)
+        let loaded: [SocialComment]
+        #if os(watchOS)
+        loaded = (await sendWatchBridgeRequest(req))?.comments ?? []
+        #else
+        loaded = (await watchBridgeHandler?(req))?.comments ?? []
+        #endif
+        guard !loaded.isEmpty else { return }
         mutatePost(id: postID) { p in
             let loadedIds = Set(loaded.map(\.id))
             p.comments = p.comments.filter { !loadedIds.contains($0.id) && $0.relativeTime == "now" } + loaded
@@ -607,7 +651,7 @@ final class AppStore: NSObject, ObservableObject {
         lastTestResult = await client.testConnection(settings: settings)
     }
 
-    // MARK: - Post Actions (Synced across Feed + Saved + Read Queue, with rollback)
+    // MARK: - Post Actions (Synced across Feed + Saved + Read Queue + Real iPhone Session)
 
     func findPost(id: String) -> SocialPost? {
         posts.first { $0.id == id } ?? savedPosts.first { $0.id == id } ?? queuedPosts.first { $0.id == id }
@@ -619,96 +663,63 @@ final class AppStore: NSObject, ObservableObject {
         if let i = queuedPosts.firstIndex(where: { $0.id == id }) { mutation(&queuedPosts[i]) }
     }
 
-    private func performOptimisticUpdate(
-        postID: String,
-        apply: (inout SocialPost) -> Void,
-        rollback: @escaping (inout SocialPost) -> Void,
-        remote: @escaping (SocialPost, WatchQOLSettings) async throws -> Void
-    ) {
-        mutatePost(id: postID, apply)
-        guard let updated = findPost(id: postID) else { return }
-        persistCollections()
+    private func dispatchInteractionToSession(_ interaction: WatchBridgeInteraction, post: SocialPost, text: String? = nil) {
+        let req = WatchBridgeRequest(kind: .performAction, urlString: post.webURLString, interaction: interaction, text: text, accountID: activeAccountID)
         Task {
-            do {
-                try await withTokenRefresh { current in
-                    try await remote(updated, current)
-                }
-            } catch {
-                mutatePost(id: postID, rollback)
-                persistCollections()
-                showToast(error.localizedDescription, isError: true)
+            #if os(watchOS)
+            if await sendWatchBridgeRequest(req) == nil,
+               WCSession.isSupported(),
+               WCSession.default.activationState == .activated,
+               let data = try? JSONEncoder().encode(req) {
+                WCSession.default.transferUserInfo([Self.bridgeRequestKey: data])
             }
+            #else
+            _ = await watchBridgeHandler?(req)
+            #endif
         }
     }
 
     func toggleLike(postID: String) {
         guard let before = findPost(id: postID) else { return }
-        performOptimisticUpdate(
-            postID: postID,
-            apply: { p in
-                p.isLiked.toggle()
-                if p.isLiked {
-                    p.likeCount += before.isDownvoted ? 2 : 1
-                    p.isDownvoted = false
-                } else {
-                    p.likeCount = max(0, p.likeCount - 1)
-                }
-            },
-            rollback: { p in
-                p.isLiked = before.isLiked
-                p.isDownvoted = before.isDownvoted
-                p.likeCount = before.likeCount
-                p.viewerLikeURI = before.viewerLikeURI
-            },
-            remote: { [weak self, client] post, current in
-                let newURI = try await client.toggleLike(post: post, nowLiked: post.isLiked, settings: current)
-                self?.mutatePost(id: postID) { $0.viewerLikeURI = post.isLiked ? newURI : nil }
+        mutatePost(id: postID) { p in
+            p.isLiked.toggle()
+            if p.isLiked {
+                p.likeCount += before.isDownvoted ? 2 : 1
+                p.isDownvoted = false
+            } else {
+                p.likeCount = max(0, p.likeCount - 1)
             }
-        )
+        }
+        guard let updated = findPost(id: postID) else { return }
+        persistCollections()
+        dispatchInteractionToSession(updated.isLiked ? .like : .unlike, post: updated)
     }
 
     func toggleDownvote(postID: String) {
         guard let before = findPost(id: postID) else { return }
-        performOptimisticUpdate(
-            postID: postID,
-            apply: { p in
-                p.isDownvoted.toggle()
-                if p.isDownvoted {
-                    p.likeCount -= before.isLiked ? 2 : 1
-                    p.isLiked = false
-                } else {
-                    p.likeCount += 1
-                }
-            },
-            rollback: { p in
-                p.isLiked = before.isLiked
-                p.isDownvoted = before.isDownvoted
-                p.likeCount = before.likeCount
-            },
-            remote: { [client] post, current in
-                try await client.toggleDownvote(post: post, nowDownvoted: post.isDownvoted, settings: current)
+        mutatePost(id: postID) { p in
+            p.isDownvoted.toggle()
+            if p.isDownvoted {
+                p.likeCount -= before.isLiked ? 2 : 1
+                p.isLiked = false
+            } else {
+                p.likeCount += 1
             }
-        )
+        }
+        guard let updated = findPost(id: postID) else { return }
+        persistCollections()
+        dispatchInteractionToSession(.downvote, post: updated)
     }
 
     func toggleRepost(postID: String) {
-        guard AppBrand.isMicroblog, let before = findPost(id: postID) else { return }
-        performOptimisticUpdate(
-            postID: postID,
-            apply: { p in
-                p.isReposted.toggle()
-                p.repostCount = max(0, p.repostCount + (p.isReposted ? 1 : -1))
-            },
-            rollback: { p in
-                p.isReposted = before.isReposted
-                p.repostCount = before.repostCount
-                p.viewerRepostURI = before.viewerRepostURI
-            },
-            remote: { [weak self, client] post, current in
-                let newURI = try await client.toggleRepost(post: post, nowReposted: post.isReposted, settings: current)
-                self?.mutatePost(id: postID) { $0.viewerRepostURI = post.isReposted ? newURI : nil }
-            }
-        )
+        guard AppBrand.isMicroblog, findPost(id: postID) != nil else { return }
+        mutatePost(id: postID) { p in
+            p.isReposted.toggle()
+            p.repostCount = max(0, p.repostCount + (p.isReposted ? 1 : -1))
+        }
+        guard let updated = findPost(id: postID) else { return }
+        persistCollections()
+        dispatchInteractionToSession(.repost, post: updated)
     }
 
     func toggleBookmark(postID: String) {
@@ -728,8 +739,7 @@ final class AppStore: NSObject, ObservableObject {
         }
         persistCollections()
         scheduleSyncToCounterpart(immediate: false)
-        // Best-effort remote sync (X Free tier omits bookmark write scope).
-        Task { try? await client.toggleBookmark(post: before, nowBookmarked: nowBookmarked, settings: settings) }
+        dispatchInteractionToSession(.bookmark, post: before)
     }
 
     func removeSavedPost(at offsets: IndexSet) {
@@ -777,21 +787,8 @@ final class AppStore: NSObject, ObservableObject {
             p.commentCount += 1
         }
         persistCollections()
-
-        do {
-            try await withTokenRefresh { current in
-                try await client.sendReply(to: targetPost, text: finalText, settings: current)
-            }
-            return true
-        } catch {
-            mutatePost(id: postID) { p in
-                p.comments.removeAll { $0.id == comment.id }
-                p.commentCount = max(0, p.commentCount - 1)
-            }
-            persistCollections()
-            showToast(error.localizedDescription, isError: true)
-            return false
-        }
+        dispatchInteractionToSession(.reply, post: targetPost, text: finalText)
+        return true
     }
 
     // MARK: - Backup Export / Import (NEVER includes device-local searches!)
@@ -826,33 +823,26 @@ final class AppStore: NSObject, ObservableObject {
     func submitNewPost(text: String, destination: String) async -> Bool {
         let trimmed = text.trimmed
         guard !trimmed.isEmpty else { return false }
-        do {
-            try await withTokenRefresh { current in
-                try await client.createPost(text: trimmed, destination: destination, settings: current)
-            }
-            let isMicro = AppBrand.isMicroblog
-            let cleanDest = destination.trimmed
-            let localPost = SocialPost(
-                id: isMicro ? "local-\(UUID().uuidString)" : "lemmy_local_\(UUID().uuidString)",
-                author: activeAccountDisplayName,
-                handle: activeAccount?.handle ?? "",
-                avatarInitials: activeAccount?.badgeInitial ?? String(AppBrand.platformName.prefix(1)).uppercased(),
-                avatarColorHex: activeAccount?.colorHex ?? (isMicro ? "1d9bf0" : "ff4500"),
-                community: isMicro ? nil : (cleanDest.isEmpty ? "c/technology" : cleanDest),
-                title: isMicro ? nil : trimmed,
-                body: isMicro ? trimmed : "",
-                webURLString: AppBrand.primaryWebURLString,
-                likeCount: 1,
-                isLiked: true
-            )
-            posts.insert(localPost, at: 0)
-            scheduleDiskCacheSave(posts)
-            showToast("Posted as \(activeAccountDisplayName)", isError: false)
-            return true
-        } catch {
-            showToast(error.localizedDescription, isError: true)
-            return false
-        }
+        let isMicro = AppBrand.isMicroblog
+        let cleanDest = destination.trimmed
+        let localPost = SocialPost(
+            id: "draft-\(UUID().uuidString)",
+            author: activeAccountDisplayName,
+            handle: activeAccount?.handle ?? "",
+            avatarInitials: activeAccount?.badgeInitial ?? String(AppBrand.platformName.prefix(1)).uppercased(),
+            avatarColorHex: activeAccount?.colorHex ?? (isMicro ? "1d9bf0" : "ff4500"),
+            community: isMicro ? nil : (cleanDest.isEmpty ? "r/all" : cleanDest),
+            title: isMicro ? nil : trimmed,
+            body: isMicro ? trimmed : "",
+            webURLString: AppBrand.composeWebURL(text: trimmed, destination: cleanDest)?.absoluteString ?? AppBrand.composeBlankURLString,
+            likeCount: 1,
+            isLiked: true
+        )
+        queuedPosts.insert(localPost, at: 0)
+        persistCollections()
+        persistAndSync(immediate: true)
+        showToast("Saved draft to iPhone to post", isError: false)
+        return true
     }
 
     // MARK: - Toast, Channels & Cache
@@ -902,6 +892,8 @@ final class AppStore: NSObject, ObservableObject {
         settings = WatchQOLSettings()
         accounts = AppBrand.defaultAccounts
         activeAccountID = nil
+        isWebSignedIn = false
+        lastSyncedFeedAt = nil
         channels = AppBrand.defaultChannels
         activeChannel = channels[0]
         savedPosts = []
@@ -967,7 +959,6 @@ final class AppStore: NSObject, ObservableObject {
         defer { if fromBackup { isSwitchingAccount = false } else { isApplyingRemoteContext = false } }
 
         let previousBucket = storageAccountID
-        let previousToken = settings.apiToken
         if let rawIncoming = payload.accounts {
             let incomingAccounts = rawIncoming.filter { !Self.isLegacyPlaceholderAccount($0) }
             accounts = incomingAccounts
@@ -988,6 +979,11 @@ final class AppStore: NSObject, ObservableObject {
         }
 
         settings = payload.settings
+        if let incomingSignedIn = payload.isWebSignedIn {
+            isWebSignedIn = incomingSignedIn
+        } else if let active = activeAccount {
+            isWebSignedIn = active.isWebSignedIn
+        }
         if let activeID = activeAccountID, let active = accounts.first(where: { $0.id == activeID }) {
             settings.apiToken = active.apiToken
             settings.refreshToken = active.refreshToken
@@ -1012,6 +1008,13 @@ final class AppStore: NSObject, ObservableObject {
         } else if !fromBackup && storageAccountID != previousBucket {
             savedPosts = Self.loadJSON([SocialPost].self, key: Self.accountKey("saved", storageAccountID)) ?? []
         }
+        if !fromBackup, let incomingFeed = payload.syncedFeedPosts, !incomingFeed.isEmpty {
+            let savedIds = Set(savedPosts.map(\.id))
+            posts = incomingFeed.map { var p = $0; p.isBookmarked = p.isBookmarked || savedIds.contains(p.id); return p }
+            lastSyncedFeedAt = payload.updatedAt ?? Date()
+            scheduleDiskCacheSave(posts)
+            prefetchMedia(around: 0)
+        }
         if payload.savedPosts != nil || payload.queuedPosts != nil {
             Self.saveJSON(Array(savedPosts.prefix(Self.maxSaved)), key: Self.accountKey("saved", storageAccountID))
             Self.saveJSON(Array(queuedPosts.prefix(Self.maxQueue)), key: Self.accountKey("queue", storageAccountID))
@@ -1020,10 +1023,6 @@ final class AppStore: NSObject, ObservableObject {
         persistCoreState()
         if !fromBackup {
             syncStatus = "Synced"
-            // If iPhone just pushed a fresh real account login to Watch, automatically refresh the feed!
-            if settings.apiToken != previousToken && !settings.apiToken.trimmed.isEmpty {
-                Task { await self.refreshFeed() }
-            }
         }
     }
 
@@ -1116,7 +1115,7 @@ final class AppStore: NSObject, ObservableObject {
             .appendingPathComponent("\(AppBrand.storagePrefix).feedcache.\(id.uuidString).json")
     }
 
-    // MARK: - WatchConnectivity (Deliberately EXCLUDES device-local searches!)
+    // MARK: - WatchConnectivity (Live Signed-In Feed Sync + Two-Way Watch Bridge)
 
     func activateConnectivityIfNeeded() {
         guard !sessionActivated, WCSession.isSupported() else { return }
@@ -1144,12 +1143,63 @@ final class AppStore: NSObject, ObservableObject {
         }
     }
 
+    #if os(iOS)
+    func pushLiveFeedMessageToWatchIfReachable() {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isReachable,
+              let data = buildWatchSafePayloadData() else { return }
+        session.sendMessage([Self.liveFeedPushKey: data], replyHandler: nil, errorHandler: nil)
+    }
+    #endif
+
+    #if os(watchOS)
+    private func sendWatchBridgeRequest(_ request: WatchBridgeRequest) async -> WatchBridgeResponse? {
+        guard WCSession.isSupported() else { return nil }
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isReachable,
+              let reqData = try? JSONEncoder().encode(request) else { return nil }
+
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            let lock = NSLock()
+            let finish: (WatchBridgeResponse?) -> Void = { value in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: value)
+            }
+
+            Task {
+                try? await Task.sleep(nanoseconds: 14_000_000_000)
+                finish(nil)
+            }
+
+            session.sendMessage(
+                [Self.bridgeRequestKey: reqData],
+                replyHandler: { reply in
+                    if let respData = reply[Self.bridgeResponseKey] as? Data,
+                       let decoded = try? JSONDecoder().decode(WatchBridgeResponse.self, from: respData) {
+                        finish(decoded)
+                    } else {
+                        finish(nil)
+                    }
+                },
+                errorHandler: { _ in
+                    finish(nil)
+                }
+            )
+        }
+    }
+    #endif
+
     private func buildWatchSafePayloadData() -> Data? {
         let encoder = JSONEncoder()
         let maxBytes = 55_000
 
         func slim(_ source: [SocialPost], limit: Int, comments: Int, bodyLimit: Int?, trimGallery: Bool) -> [SocialPost]? {
-            guard limit > 0 else { return nil }
+            guard limit > 0, !source.isEmpty else { return nil }
             return source.prefix(limit).map { post in
                 var s = post
                 s.comments = comments > 0 ? Array(post.comments.prefix(comments)) : []
@@ -1159,20 +1209,30 @@ final class AppStore: NSObject, ObservableObject {
             }
         }
 
-        // Progressive compaction prevents updateApplicationContext from hitting WCErrorCodePayloadTooLarge (64 KB).
-        let tiers: [(saved: Int, queued: Int, sc: Int, qc: Int, body: Int?, trim: Bool)] = [
-            (15, 10, 3, 2, nil, false),
-            (12, 10, 0, 0, 600, false),
-            (8, 8, 0, 0, 320, true),
-            (4, 4, 0, 0, 180, true),
-            (0, 0, 0, 0, nil, true)
+        // Progressive compaction keeps live feed + saved + queue safely under WatchConnectivity's 64 KB cap.
+        let tiers: [(feed: Int, saved: Int, queued: Int, body: Int?, trim: Bool)] = [
+            (25, 10, 8, 500, false),
+            (20, 8, 6, 360, true),
+            (15, 6, 5, 240, true),
+            (10, 4, 4, 180, true),
+            (6, 0, 0, 140, true),
+            (0, 0, 0, nil, true)
         ]
+        #if os(iOS)
+        let includeFeed = !posts.isEmpty
+        #else
+        let includeFeed = false
+        #endif
+
         for t in tiers {
             let payload = SyncPayload(
                 settings: settings,
                 channels: channels,
-                savedPosts: slim(savedPosts, limit: t.saved, comments: t.sc, bodyLimit: t.body, trimGallery: t.trim),
-                queuedPosts: slim(queuedPosts, limit: t.queued, comments: t.qc, bodyLimit: t.body, trimGallery: t.trim),
+                savedPosts: slim(savedPosts, limit: t.saved, comments: 0, bodyLimit: t.body, trimGallery: t.trim),
+                queuedPosts: slim(queuedPosts, limit: t.queued, comments: 0, bodyLimit: t.body, trimGallery: t.trim),
+                syncedFeedPosts: includeFeed ? slim(posts, limit: t.feed, comments: 0, bodyLimit: t.body, trimGallery: t.trim) : nil,
+                syncedFeedChannelTitle: includeFeed ? activeChannel.title : nil,
+                isWebSignedIn: isWebSignedIn,
                 accounts: accounts,
                 activeAccountID: activeAccountID
             )
@@ -1185,8 +1245,10 @@ final class AppStore: NSObject, ObservableObject {
 extension AppStore: WCSessionDelegate {
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         let existing = session.receivedApplicationContext
+        let reachable = session.isReachable
         Task { @MainActor in
             guard activationState == .activated else { return }
+            self.isWatchReachable = reachable
             self.syncStatus = "Ready"
             if let data = existing[Self.contextKey] as? Data, let payload = try? JSONDecoder().decode(SyncPayload.self, from: data) {
                 self.applyPayload(payload, fromBackup: false)
@@ -1195,10 +1257,72 @@ extension AppStore: WCSessionDelegate {
         }
     }
 
+    nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
+        let reachable = session.isReachable
+        Task { @MainActor in
+            self.isWatchReachable = reachable
+        }
+    }
+
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         guard let data = applicationContext[Self.contextKey] as? Data,
               let payload = try? JSONDecoder().decode(SyncPayload.self, from: data) else { return }
         Task { @MainActor in self.applyPayload(payload, fromBackup: false) }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        if let data = message[Self.liveFeedPushKey] as? Data,
+           let payload = try? JSONDecoder().decode(SyncPayload.self, from: data) {
+            Task { @MainActor in self.applyPayload(payload, fromBackup: false) }
+        }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
+        if let data = message[Self.liveFeedPushKey] as? Data,
+           let payload = try? JSONDecoder().decode(SyncPayload.self, from: data) {
+            Task { @MainActor in
+                self.applyPayload(payload, fromBackup: false)
+                replyHandler(["ok": true])
+            }
+            return
+        }
+        #if os(iOS)
+        if let reqData = message[Self.bridgeRequestKey] as? Data,
+           let req = try? JSONDecoder().decode(WatchBridgeRequest.self, from: reqData) {
+            Task { @MainActor in
+                let response: WatchBridgeResponse
+                if let handler = self.watchBridgeHandler {
+                    response = await handler(req)
+                } else {
+                    response = WatchBridgeResponse(
+                        ok: !self.posts.isEmpty,
+                        signedIn: self.isWebSignedIn,
+                        handle: self.activeAccount?.handle,
+                        message: self.posts.isEmpty ? "Open \(AppBrand.appName) on iPhone to sync" : nil,
+                        posts: Array(self.posts.prefix(25))
+                    )
+                }
+                if let respData = try? JSONEncoder().encode(response) {
+                    replyHandler([Self.bridgeResponseKey: respData])
+                } else {
+                    replyHandler([:])
+                }
+            }
+            return
+        }
+        #endif
+        replyHandler([:])
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        #if os(iOS)
+        if let reqData = userInfo[Self.bridgeRequestKey] as? Data,
+           let req = try? JSONDecoder().decode(WatchBridgeRequest.self, from: reqData) {
+            Task { @MainActor in
+                _ = await self.watchBridgeHandler?(req)
+            }
+        }
+        #endif
     }
 
     #if os(iOS)
