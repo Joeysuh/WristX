@@ -84,7 +84,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="latest"
-          NOTES="WristX v3.0.0 Flagship — 100% free Apple Watch X client (**WristX.ipa**) featuring universal free RSS/Atom/JSON Feed parser, multi-account switching (Main/Alt/Guest isolated sessions), strictly separate Watch-only vs iPhone-only searches, multi-photo galleries, Apollo-style collapsible colored threads, hands-free Read Aloud TTS, Apple Handoff, spoiler/NSFW veil, swipeable Saved & Read Queue decks, custom Watch accent themes, and a 4-tab iOS 17 companion app."
+          NOTES="WristX v4.0.0 — 100% free Apple Watch X client (**WristX.ipa**) overhauled with 35%+ leaner codebase, CDATA & resolution-scored RSS/Atom/JSON Feed parser, decluttered 40mm-49mm Watch header & 2x2 Menu Hero Deck, single-row 7-swatch OLED accent bar, pure black Apollo-style collapsible threads, hands-free Read Aloud TTS with proper audio unducking, multi-photo galleries & Crown zoom, strictly isolated Watch vs iPhone searches, multi-account switching, Apple Handoff, and a streamlined iOS 17 companion with Light/Dark contrast-safe themes and native swipe actions."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "WristX Latest IPA" --notes "${NOTES}"
             gh release upload "${TAG}" build/WristX.ipa --clobber

@@ -15,17 +15,13 @@ final class WatchWebLauncher: ObservableObject {
         currentSession = nil
         lastError = nil
         isOpening = true
-
-        if hapticsEnabled {
-            WKInterfaceDevice.current().play(.click)
-        }
+        WatchHaptic.play(.click, enabled: hapticsEnabled)
 
         let completion: ASWebAuthenticationSession.CompletionHandler = { [weak self] _, error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isOpening = false
                 self.currentSession = nil
-
                 if let authError = error as? ASWebAuthenticationSessionError,
                    authError.code == .canceledLogin {
                     return
@@ -58,6 +54,13 @@ final class WatchWebLauncher: ObservableObject {
             isOpening = false
             currentSession = nil
             lastError = "Could not start live web session."
+        }
+    }
+
+    func openAfterDismiss(url: URL, ephemeral: Bool, hapticsEnabled: Bool) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            self?.open(url: url, ephemeral: ephemeral, hapticsEnabled: hapticsEnabled)
         }
     }
 }

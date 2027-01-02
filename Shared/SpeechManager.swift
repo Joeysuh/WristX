@@ -2,14 +2,14 @@ import AVFoundation
 import Combine
 import Foundation
 
-/// Lightweight hands-free Read Aloud engine (AirPods / Watch speaker / iPhone speaker).
+/// Hands-free Read Aloud engine (AirPods / Watch speaker / iPhone speaker).
 @MainActor
 final class SpeechManager: NSObject, ObservableObject {
     static let shared = SpeechManager()
 
     @Published private(set) var speakingPostID: String?
-
     private let synthesizer = AVSpeechSynthesizer()
+    private var activeUtteranceID: ObjectIdentifier?
 
     override private init() {
         super.init()
@@ -21,13 +21,12 @@ final class SpeechManager: NSObject, ObservableObject {
     }
 
     func toggleSpeak(postID: String, text: String) {
-        if speakingPostID == postID && synthesizer.isSpeaking {
+        if isSpeaking(postID: postID) {
             stop()
             return
         }
         stop()
-
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = text.trimmed
         guard !cleaned.isEmpty else { return }
 
         let session = AVAudioSession.sharedInstance()
@@ -36,29 +35,34 @@ final class SpeechManager: NSObject, ObservableObject {
 
         let utterance = AVSpeechUtterance(string: cleaned)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04
-        utterance.pitchMultiplier = 1.0
+        activeUtteranceID = ObjectIdentifier(utterance)
         speakingPostID = postID
         synthesizer.speak(utterance)
     }
 
     func stop() {
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        activeUtteranceID = nil
+        if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         speakingPostID = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func clearIfCurrent(_ utteranceID: ObjectIdentifier) {
+        guard activeUtteranceID == utteranceID else { return }
+        activeUtteranceID = nil
+        speakingPostID = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }
 
 extension SpeechManager: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.speakingPostID = nil
-        }
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor in self.clearIfCurrent(id) }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.speakingPostID = nil
-        }
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor in self.clearIfCurrent(id) }
     }
 }
