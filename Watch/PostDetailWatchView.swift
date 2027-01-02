@@ -277,8 +277,7 @@ struct PostDetailWatchView: View {
             .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(fg)
             .padding(.horizontal, 3)
-            .frame(width: fixedWidth, minHeight: 36)
-            .frame(maxWidth: fixedWidth == nil ? .infinity : nil)
+            .frame(minWidth: fixedWidth, maxWidth: fixedWidth ?? .infinity, minHeight: 36)
             .background(Capsule().fill(bg))
             .contentShape(Capsule())
         }

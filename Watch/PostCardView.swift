@@ -264,7 +264,7 @@ struct PostCardView: View {
                 .font(.system(size: 11, weight: .bold))
                 .symbolEffect(.bounce, value: trigger)
                 .foregroundStyle(tint)
-                .frame(width: 30, minHeight: 34)
+                .frame(width: 30, height: 34)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(WatchPalette.surface))
                 .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
@@ -282,7 +282,7 @@ struct PostCardView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(post.isBookmarked ? accent : (isQueued ? accent.opacity(0.9) : Color.secondary))
                     .symbolEffect(.bounce, value: post.isBookmarked)
-                    .frame(width: 30, minHeight: 34)
+                    .frame(width: 30, height: 34)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(WatchPalette.surface))
                     .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 if isQueued {
