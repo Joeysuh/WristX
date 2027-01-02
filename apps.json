@@ -18,12 +18,12 @@
       "category": "social",
       "versions": [
         {
-          "version": "5.1.0",
-          "buildVersion": "9",
-          "date": "2027-01-02T14:45:33Z",
-          "localizedDescription": "v5.1.0: Fixed real X account sign-in on iPhone using Apple In-App Safari (SFSafariViewController) so Continue with Google, Sign in with Apple (Face ID), Passkeys, iCloud Keychain AutoFill, and password login all work natively. Adds 1-tap Paste & Send link to Apple Watch Queue and hardens optional Isolated WebView mode.",
+          "version": "5.2.0",
+          "buildVersion": "10",
+          "date": "2027-01-02T15:07:32Z",
+          "localizedDescription": "v5.2.0: Removed all placeholder/dummy accounts on iPhone and Apple Watch (auto-cleans old placeholder accounts on update) and enabled instant auto-open of real X in Apple In-App Safari on iPhone launch (plus Watch auto-open).",
           "downloadURL": "https://github.com/Joeysuh/WristX/releases/download/latest/WristX.ipa",
-          "size": 1870212,
+          "size": 1914521,
           "minOSVersion": "17.0"
         }
       ],
@@ -43,12 +43,12 @@
       "category": "social",
       "versions": [
         {
-          "version": "5.1.0",
-          "buildVersion": "9",
-          "date": "2027-01-02T14:45:22Z",
-          "localizedDescription": "v5.1.0: Fixed real Reddit account sign-in on iPhone using Apple In-App Safari (SFSafariViewController) so Continue with Google, Sign in with Apple (Face ID), Passkeys, iCloud Keychain AutoFill, and password login all work natively. Adds 1-tap Paste & Send link to Apple Watch Queue and hardens optional Isolated WebView mode.",
+          "version": "5.2.0",
+          "buildVersion": "10",
+          "date": "2027-01-02T15:07:16Z",
+          "localizedDescription": "v5.2.0: Removed all placeholder/dummy accounts on iPhone and Apple Watch (auto-cleans old placeholder accounts on update) and enabled instant auto-open of real Reddit in Apple In-App Safari on iPhone launch (plus Watch auto-open).",
           "downloadURL": "https://github.com/Joeysuh/WristReddit/releases/download/latest/WristReddit.ipa",
-          "size": 1894377,
+          "size": 1938337,
           "minOSVersion": "17.0"
         }
       ],
