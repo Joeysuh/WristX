@@ -76,8 +76,8 @@ struct WatchRootView: View {
                 onOpenCompose: { presentAfterMenu { showingCompose = true } },
                 onOpenAccounts: { presentAfterMenu { showingAccounts = true } },
                 onOpenSearch: { presentAfterMenu { showingSearch = true } },
-                onOpenCollections: { tab in collectionsInitialTab = tab; presentAfterMenu { showingCollections = true } },
-                onJumpToTop: { presentAfterMenu { withAnimation(.easeOut(duration: 0.2)) { activeIndex = 0 } } }
+                onJumpToTop: { presentAfterMenu { withAnimation(.easeOut(duration: 0.2)) { activeIndex = 0 } } },
+                onOpenCollections: { tab in collectionsInitialTab = tab; presentAfterMenu { showingCollections = true } }
             )
         }
         .sheet(isPresented: $showingAccounts) { WatchAccountSheet() }
