@@ -1488,11 +1488,11 @@ private struct NativeSignInSheet: View {
                 instanceHost: instanceHost.trimmed.isEmpty ? AppBrand.defaultInstanceHost : instanceHost.trimmed,
                 totp: totp.trimmed
             )
-            Haptics.fire(.success, enabled: store.settings.hapticsEnabled)
+            Haptics.fire(.medium, enabled: store.settings.hapticsEnabled)
             dismiss()
             onSignedIn()
         } catch {
-            Haptics.fire(.error, enabled: store.settings.hapticsEnabled)
+            Haptics.fire(.heavy, enabled: store.settings.hapticsEnabled)
             errorMessage = error.localizedDescription
         }
     }
